@@ -343,6 +343,21 @@ All screenshots come from the real app (5.0, running against a local test lab). 
 
 ---
 
+## Company version vs. GitHub version
+
+NetScout comes in two versions. They are **the same program with the same 58 tools**. The only difference is how
+**remote power** (switching PCs off and on from NetScout) is set up:
+
+| | 🌐 GitHub version (this repository) | 🏢 Company version |
+|:--|:--|:--|
+| **Made for** | Homes, labs and small networks | A managed company network: a Windows domain with many PCs |
+| **Remote-power login** | One shared admin login, saved once in NetScout | No login to remember: NetScout uses your domain sign-in |
+| **Setting up the PCs** | Windows: run the setup once per PC (option 4). Linux / Mac: run the script, pick option 1 and paste NetScout's key | Windows: run option 1 once per PC, or push it to all of them silently (`-EnableRemote`). Linux / Mac: push the script with Ansible, Jamf / MDM or SSH |
+| **Where to get it** | Here: free and open source (AGPL-3.0) | Not published. It's the edition for the company NetScout was originally built for |
+
+Everything else (scanning, security, Guardian, the Reaper, the manuals) is identical, and the GitHub download includes the
+same remote-power setup, so the domain way works with it too.
+
 ## Install & run
 
 ### Option A — the installers (recommended)
