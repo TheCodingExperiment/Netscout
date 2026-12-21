@@ -4,6 +4,19 @@ REM The results in dist\ do NOT need Python on any machine you copy them to afte
 REM now PROVES that before it finishes, by starting the built program with Python hidden from it.
 setlocal
 cd /d "%~dp0"
+REM 4.0: the netscout_intel folder (subnets, identity, switches, performance, reports...) must sit next to
+REM netscout_gui.py - PyInstaller packs it into the program from there.
+if not exist "netscout_intel\__init__.py" (
+    echo ERROR: the netscout_intel folder is missing next to this file. Copy the whole build folder.
+    pause
+    exit /b 1
+)
+REM 4.1: so must the netscout_reaper folder (the Reaper's animation engine)
+if not exist "netscout_reaper\__init__.py" (
+    echo ERROR: the netscout_reaper folder is missing next to this file. Copy the whole build folder.
+    pause
+    exit /b 1
+)
 
 echo ============================================================
 echo  NetScout - Windows Build
@@ -68,7 +81,7 @@ echo.
 
 REM ---- 5. Tools ----------------------------------------------------------------------------------
 echo Installing/upgrading PyInstaller (required, one-time, needs internet)...
-%PY% -m pip install --upgrade --only-binary=:all: pyinstaller pyinstaller-hooks-contrib
+%PY% -m pip install --upgrade --only-binary=:all: "pyinstaller>=6,<7" pyinstaller-hooks-contrib
 if errorlevel 1 (
     echo.
     echo ERROR: Could not install PyInstaller - see the messages above for why.
@@ -80,7 +93,7 @@ echo Installing bleak (optional - adds Bluetooth scanning to the built app)...
 REM --only-binary: never try to COMPILE bleak's Windows "winrt" parts from source (needs a full MSVC
 REM toolchain and can die in an internal compiler crash). Not fatal: without bleak, everything except
 REM Bluetooth still works and the app says so.
-%PY% -m pip install --upgrade --only-binary=:all: bleak
+%PY% -m pip install --upgrade --only-binary=:all: "bleak<4"
 if errorlevel 1 (
     echo.
     echo WARNING: Could not install bleak - continuing WITHOUT Bluetooth support in this build.
@@ -260,7 +273,30 @@ pause
 exit /b 1
 
 :selftestfail
+set SELFRC=%errorlevel%
 echo.
+if "%SELFRC%"=="4" (
+    echo ERROR: The built NetScout.exe can't open its asset-inventory database - SQLite was not packaged.
+    echo        Do not hand this copy out. Install Python from python.org ^(its sqlite3 is included^),
+    echo        then run this script again.
+    pause
+    exit /b 1
+)
+if "%SELFRC%"=="5" (
+    echo ERROR: The built NetScout.exe starts, but its data-safety / money self-check failed -
+    echo        a standard module was not packaged. Do not hand this copy out. Install Python from
+    echo        python.org, then run this script again.
+    pause
+    exit /b 1
+)
+if "%SELFRC%"=="6" (
+    echo ERROR: The built NetScout.exe starts, but the netscout_intel or netscout_reaper folder was not
+    echo        packed into it - network intelligence or the Reaper's animation would be switched off.
+    echo        Do not hand this copy out. Make sure both folders sit next to netscout_gui.py, then run
+    echo        this script again.
+    pause
+    exit /b 1
+)
 echo ERROR: The built NetScout.exe did NOT start without Python.
 echo        Do not hand this copy out - it would fail on PCs without Python.
 echo.

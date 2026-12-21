@@ -11,6 +11,17 @@ echo "This step needs Python only on THIS machine, right now, to build the app."
 echo "The finished NetScout will NOT need Python on the machines it is copied to."
 echo
 
+# 4.0: the netscout_intel folder must sit next to netscout_gui.py - PyInstaller packs it into the program.
+if [ ! -f "$(dirname "$0")/netscout_intel/__init__.py" ]; then
+    echo "ERROR: the netscout_intel folder is missing next to this script - copy the whole build folder."
+    exit 1
+fi
+# 4.1: so must the netscout_reaper folder (the Reaper's animation engine)
+if [ ! -f "$(dirname "$0")/netscout_reaper/__init__.py" ]; then
+    echo "ERROR: the netscout_reaper folder is missing next to this script - copy the whole build folder."
+    exit 1
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
     echo "ERROR: python3 was not found on this machine."
     echo
@@ -39,8 +50,8 @@ if ! python3 -c "import tkinter; tkinter.Tcl().eval('info patchlevel')" >/dev/nu
 fi
 
 echo "Installing/upgrading PyInstaller (required, one-time, needs internet)..."
-python3 -m pip install --upgrade --only-binary=:all: pyinstaller --break-system-packages 2>/dev/null \
-    || python3 -m pip install --upgrade --only-binary=:all: pyinstaller
+python3 -m pip install --upgrade --only-binary=:all: 'pyinstaller>=6,<7' --break-system-packages 2>/dev/null \
+    || python3 -m pip install --upgrade --only-binary=:all: 'pyinstaller>=6,<7'
 
 echo
 echo "Installing bleak (optional - adds Bluetooth scanning to the built app)..."
@@ -50,8 +61,8 @@ echo "Installing bleak (optional - adds Bluetooth scanning to the built app)..."
 # version odd enough that no prebuilt package existed for it yet). This step is run SEPARATELY from
 # PyInstaller above and is allowed to fail: Bluetooth is optional, and the built app already handles
 # running without bleak bundled - see ensure_bleak() in netscout.py.
-if ! { python3 -m pip install --upgrade --only-binary=:all: bleak --break-system-packages 2>/dev/null \
-    || python3 -m pip install --upgrade --only-binary=:all: bleak; }; then
+if ! { python3 -m pip install --upgrade --only-binary=:all: 'bleak<4' --break-system-packages 2>/dev/null \
+    || python3 -m pip install --upgrade --only-binary=:all: 'bleak<4'; }; then
     echo "WARNING: Could not install bleak - continuing WITHOUT Bluetooth support in this build."
     echo "This usually means no ready-made bleak package exists yet for this exact Python build."
 fi
@@ -76,8 +87,23 @@ if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ "$(uname)" != "Darwin" ]; then
 elif env -i HOME="$HOME" DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" XAUTHORITY="${XAUTHORITY:-}" PATH=/usr/bin:/bin "dist/NetScout" --selftest; then
     echo "  OK - it starts on its own."
 else
-    echo "  ERROR: the built program did NOT start without Python - don't hand this copy out."
-    echo "  Set console=True in netscout.spec, rebuild, and run it from a terminal to see why."
+    rc=$?
+    if [ "$rc" = "4" ]; then
+        echo "  ERROR: the built program can't open its asset-inventory database - SQLite was not packaged."
+        echo "  Don't hand this copy out. Rebuild with a Python whose sqlite3 module works"
+        echo "  (python.org, Homebrew, or your distro's python3), then run this script again."
+    elif [ "$rc" = "5" ]; then
+        echo "  ERROR: the built program starts, but its data-safety / money self-check failed - a standard"
+        echo "  module was not packaged. Don't hand this copy out. Rebuild with python.org, Homebrew or your"
+        echo "  distro's python3, then run this script again."
+    elif [ "$rc" = "6" ]; then
+        echo "  ERROR: the built program starts, but the netscout_intel or netscout_reaper folder was not packed"
+        echo "  into it (network intelligence / the Reaper's animation would be switched off). Don't hand this"
+        echo "  copy out. Make sure both folders sit next to netscout_gui.py, then run this script again."
+    else
+        echo "  ERROR: the built program did NOT start without Python - don't hand this copy out."
+        echo "  Set console=True in netscout.spec, rebuild, and run it from a terminal to see why."
+    fi
     exit 1
 fi
 rm -rf build   # half-built intermediate files - never hand those out

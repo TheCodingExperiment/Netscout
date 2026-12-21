@@ -10,9 +10,10 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
-VERSION="${NETSCOUT_VERSION:-1.5.0}"
+VERSION="${NETSCOUT_VERSION:-5.0.0}"
 
-for f in netscout.py netscout_gui.py; do
+for f in netscout.py netscout_gui.py netscout_intel/__init__.py netscout_intel/store.py netscout_intel/schema.py \
+         netscout_reaper/__init__.py netscout_reaper/director.py; do
     [ -f "$f" ] || { echo "ERROR: $f not found next to this script."; exit 1; }
 done
 
@@ -25,6 +26,13 @@ install -d "$PKG/opt/netscout" "$PKG/usr/bin" "$PKG/usr/share/applications" \
 
 # the program itself (engine + GUI must sit together so `import netscout` resolves)
 install -m 0644 netscout.py netscout_gui.py "$PKG/opt/netscout/"
+# 4.0: the intelligence package (subnets, identity, switches, performance, anomalies, vulnerabilities, reports...)
+install -d "$PKG/opt/netscout/netscout_intel"
+install -m 0644 netscout_intel/*.py "$PKG/opt/netscout/netscout_intel/"
+# 4.1: the Reaper's animation engine
+install -d "$PKG/opt/netscout/netscout_reaper"
+install -m 0644 netscout_reaper/*.py "$PKG/opt/netscout/netscout_reaper/"
+if [ -d fonts ]; then install -d "$PKG/opt/netscout/fonts"; install -m 0644 fonts/* "$PKG/opt/netscout/fonts/"; fi
 
 # a launcher on PATH
 cat > "$PKG/usr/bin/netscout" <<'EOF'
@@ -95,7 +103,7 @@ chmod 0755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/postrm"
 
 chmod 0755 "$PKG"
 OUT="netscout_${VERSION}_all.deb"
-dpkg-deb --root-owner-group --build "$PKG" "$OUT" >/dev/null
+dpkg-deb --root-owner-group -Zxz --build "$PKG" "$OUT" >/dev/null
 echo
 echo "============================================================"
 echo " Built: $OUT   (works on every Debian/Ubuntu/Mint/Raspberry Pi)"

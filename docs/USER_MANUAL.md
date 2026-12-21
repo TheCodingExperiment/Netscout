@@ -48,14 +48,29 @@ That's it. If you forget one, come back here.
 
 ---
 
-## Step 1 — Open NetScout
+## Step 1 — Install and open NetScout
 
-- **Easiest way:** double-click the **NetScout** icon (the skull). That's it — nothing
-  to install.
-  - **Windows** might show a blue box saying *"Windows protected your PC."* Don't worry —
+**Installing (once per computer).** Open the folder for your computer (*NetScout Windows Build*,
+*NetScout Linux Build* or *NetScout macOS Build*), then the **Company version** or **GitHub version**
+folder (same program — see "Switching computers off from NetScout" further down), and:
+
+- **Windows:** run **NetScout-Setup.exe**. Leave **"Install or update Python and Bluetooth support"**
+  ticked: it puts Python on the PC if it's missing, updates it if there's a newer one, and adds
+  Bluetooth scanning. It only installs Python's official, signed installer. (NetScout itself works
+  without Python — this is a bonus for Bluetooth and the command line.)
+- **Linux:** open a terminal in the folder and type `sudo ./install-netscout-linux.sh`. It installs or
+  updates Python and Bluetooth support the safe way for Linux, then adds NetScout to your apps menu.
+- **Mac:** double-click **install-netscout-macos.command**. It installs or updates Python (only
+  Python's official, Apple-checked installer), adds Bluetooth support, and puts **NetScout** in your
+  Applications folder. Your Mac asks for *your* password once — that's normal.
+
+You can run the installer again later — it only updates what's out of date.
+
+- **Easiest way to open it:** double-click the **NetScout** icon (the skull).
+    - **Windows** might show a blue box saying *"Windows protected your PC."* Don't worry —
     this is **not** a virus warning. It just means the app isn't from the Microsoft
     Store. Click **More info**, then **Run anyway**.
-  - **Mac** might say it can't check the app. **Right-click** the icon → **Open** →
+    - **Mac** might say it can't check the app. **Right-click** the icon → **Open** →
     **Open**. You only do this once.
 
 - **If you only have files ending in `.py`:** those need a program called Python
@@ -68,7 +83,9 @@ When it opens you'll see:
 
 - a **skull** and a **list of buttons** down the **left side** — these are the tools;
 - your own network info across the **top**;
-- a big **empty space in the middle** — this is where results appear.
+- the **DASHBOARD** in the middle — your whole network at a glance. Before your very first scan
+  it simply says *"No scans yet"*; it fills in by itself as you scan. (When you run a tool, its
+  results appear in this same space.)
 
 ---
 
@@ -85,7 +102,17 @@ recognise most of them (your phone, your laptop, the printer…).
 
 **What the columns mean (left to right, the important ones):**
 
-- a dot and **ONLINE** — the device is switched on and responding.
+- a coloured dot and the **STATUS** — **green / ONLINE**: switched on and answering. **Yellow / NO PING**:
+  it's on the network but doesn't answer pings — usually asleep (idle), or a firewall that ignores pings.
+  **Red / OFFLINE**: it answered before and has stopped (you'll see this in LIVE MONITOR).
+
+  **New in v1.6.0 — the quiet ones show up too.** Some phones and laptops are set to be "invisible":
+  they ignore pings, hide their real hardware address and run nothing you can connect to. NetScout now
+  finds them anyway. To be on the network at all, a device *must* answer a low-level "who is at this
+  address?" question (ARP), so NetScout quietly asks for every address on your network and lists whoever
+  answers — even the stealthy ones. This needs no administrator rights and works on Windows, Mac and
+  Linux. (It only covers **your own** network — the one you're connected to; it can't see a neighbour's
+  WiFi, and finding a device still doesn't let you switch it off unless you have its login.)
 - **IP ADDRESS** — its address right now (e.g. `192.168.1.42`).
 - **TYPE / DEVICE** — NetScout's best guess at what it is (Phone, Laptop, Desktop,
   Printer, Camera…). When a device gives away its model, NetScout names it — so instead
@@ -93,6 +120,18 @@ recognise most of them (your phone, your laptop, the printer…).
   **"HP EliteBook"**, **"Samsung Galaxy Book"** or **"Apple MacBook"**. It knows the
   common laptop and desktop lines from Dell, HP, Lenovo, ASUS, Acer, MSI, Apple, Samsung,
   Huawei, Microsoft and more, and tells a laptop apart from a desktop.
+  **New in v1.6.0:** click a device and the line at the bottom says **how sure NetScout is**
+  (e.g. *"type: Printer (99% sure)"*) and **why** — what the device announced about itself, its
+  open ports, its maker, its name. A low percentage means "best guess"; a high one means the
+  device said so itself. **Printers** also show their **state, any alerts (paper jam, out of
+  paper…), toner/ink levels with a LOW warning, page count and serial number** — read straight
+  from the printer, the same way your computer's print dialog asks it.
+  **Also new in v1.6.0:** many devices now **say exactly what they are** — a Chromecast, Sonos
+  speaker, Roku, Hue bridge, Shelly plug, Samsung TV or Apple device gives its real model and
+  name, and a Windows PC its **exact Windows version** (e.g. *Windows 11 23H2*) and its own
+  name. The line at the bottom shows the **os** and what **identified** the device. A PC still on
+  **Windows 10** (no more security updates since 14 October 2025) or an even older Windows is
+  marked as a risk. NetScout only *asks* — it never logs in to anything.
 - **RISK** — a safety rating. Blank or "NONE" is fine. "LOW/MEDIUM/HIGH" means it's
   worth a closer look (click the row to see why at the bottom).
 - **PRIORITY** — NetScout's own **0–100 score for how much a device should worry you**,
@@ -144,6 +183,65 @@ getting a lot of value.
 
 ## Step 3 — Finding your way around
 
+### The NetScout 3.0 screen, piece by piece (new in 3.0)
+
+- **Top bar.**
+    - **NETSCOUT** with its version on the left.
+    - On the right: your computer's address, then a small pill that shows what NetScout is doing right now
+    (**IDLE**, **SCAN**, **WATCH**, **THREAT** …), then **Refresh**.
+- **Tabs** (under the top bar).
+    - Every tab shows its tool's icon.
+    - A **red dot** means something is running in that tab.
+    - A **red number** counts alerts in that tab you haven't looked at yet.
+- **Sidebar** (left). All the tools, in sections (HOME, RECON, SECURITY …).
+    - **Find a tool:** press **Ctrl + K** (or click the box at the top) and start typing, e.g. *port* or
+    *camera*. **Enter** opens the first match and **Esc** clears the box.
+    - **Too many tools?** Click a section's name to **fold it away**; click it again to open it. NetScout
+    remembers which sections you folded.
+- **Workspace header** (above the buttons). The tool's name and section, plus what this tab is doing:
+    - **READY** — nothing has run here yet
+    - **RUNNING 00:12** — with a thin red line sweeping underneath
+    - **COMPLETE 4.2 s**
+    - **STOPPED**
+    - **FAILED** — something went wrong; the log says what
+- **An empty tab** shows the tool's icon and *"Press Run to start"* instead of a blank page.
+- **The Reaper** (right). NetScout's mascot. It tells you what's happening, and it only ever reacts to things
+  that really happened:
+
+  | What the Reaper shows | What it means |
+  |---|---|
+  | **Idle** — calm, eyes low | Nothing is running. Now and then it blinks or looks around. |
+  | **Watching** | A monitor is running (LIVE MONITOR, BACKGROUND WATCH, THREAT MONITOR). |
+  | **Scanning** — eyes brighter | A scan is running. |
+  | **Investigating** — eyes hot | A security tool or audit is running. |
+  | **Threat detected** — red glow, blade raised | A tool found something that needs your attention. It stays like this until you look at that tool. |
+  | **Threat neutralised** — one stroke of the scythe, green chip | You really contained, resolved or closed an incident. |
+  | **Done** — a nod, green chip | A run finished. |
+  | **Something went wrong** — cold grey eyes, blade lowered | A run failed. Check its log. |
+
+  Under the Reaper you'll see **Activity** (what's running, and for how long) and **Recent events** (the
+  last things that happened). On a **small window** the Reaper shrinks to a little head with coloured eyes
+  and one word. It never disappears.
+- **Footer** (bottom). The status line, plus how many tasks are running and how many runs failed this
+  session.
+- **Prefer less movement?** Use **View ▾ › Reduce motion**. The Reaper and the progress line stop moving and
+  only change colour. NetScout also follows your computer's own "reduce motion" or "animations off"
+  setting (on Windows: Settings › Accessibility › Visual effects › Animation effects).
+- **Reaper standing still?** Look just under its header. A **MOTION OFF** note says why: your computer's
+  animations are off, or you turned on Reduce motion. **Click the note** to animate the Reaper in
+  NetScout; NetScout remembers that. If the Reaper can't draw at all, the same place shows
+  **REAPER ERROR** with the reason.
+
+**Handy keys:**
+
+| Key | What it does |
+|---|---|
+| **Ctrl + K** | Find a tool |
+| **Ctrl + F** | Search the current table |
+| **Ctrl + / Ctrl − / Ctrl 0** | Zoom the table in / out / back to normal |
+| **F11** | Fullscreen |
+| **Esc** | Leave Fullscreen or the expanded map |
+
 The buttons you'll use most:
 
 | Button | What it does |
@@ -171,6 +269,71 @@ more to scroll that way right now — that's normal.
 
 You don't need to learn all of these. Start with the ones marked **⭐**.
 
+### ⭐ Your home screen — DASHBOARD (new in v1.6.0)
+
+NetScout now **opens on the DASHBOARD** — a status board for your network, built from every scan
+you've ever run. Across the top:
+
+- **NETWORK GRADE** — A (great) to F (needs work), from the most serious problem found. It also
+  tells you if it went **up** or **down** since the scan before (*"down from C"*).
+- **DEVICES** — how many were on the network at the last scan, out of how many NetScout knows.
+- **AT RISK** — devices with a medium-or-worse problem right now.
+- **NEW THIS WEEK** — devices that appeared for the very first time in the last 7 days.
+
+Below that:
+
+- **Devices over the last 30 days** — a line showing your network growing or shrinking, with each
+  scan's grade written underneath (green A/B, amber C, red D/F), so you can *see* things getting
+  better or worse.
+- **Needs attention** — the devices with problems, worst first.
+- **Security status** *(new in 3.0)* — six quick lines:
+    - open findings (by severity)
+    - open incidents
+    - vulnerabilities past their fix-by date
+    - your last posture score (with its date)
+    - the Guardian's last check
+    - how fresh the threat-intelligence data is
+    - *(new in 4.0)* **Anomalies** — how many unusual things are going on right now (from ANOMALIES)
+    - *(new in 4.0)* **Vuln remediation** — open vulnerability records, how many are actively exploited, and
+    how many fixes are still waiting to be confirmed (from VULN REMEDIATION)
+
+  The line at the very bottom of the board also shows, since 4.0, how many devices NetScout tracks on your
+  configured ranges, how many performance monitors are OK, and when the last verified backup was made.
+
+  Every line comes from what NetScout has recorded. If something hasn't been checked yet, it says
+  **"not assessed yet"** (and which tool to run) instead of showing a number.
+- **Monitoring** *(new in 3.0)* — a little calendar of the last 4 weeks. Each square is a day; the redder it
+  is, the more scans ran that day. Empty squares are days nobody was watching. A square outlined in amber
+  had a bad grade (D or F).
+- **Recent actions** — the last few things NetScout *did* (from the ACTION LOG).
+- **On the network** — what kinds of devices you have (laptops, cameras, phones…).
+- **After-hours power** — roughly what machines left on overnight cost per year (an estimate,
+  from POWER SAVER), and how many power policies you've applied.
+
+**SCAN NOW** scans your network and brings you straight back to a refreshed dashboard. The more
+you scan (or leave BACKGROUND WATCH running), the more useful the trend line gets.
+
+### ⭐ Every device you've ever seen — ASSET INVENTORY (new in v1.6.0)
+
+NetScout now **remembers** every device it finds, across every scan and every network. Open
+**ASSET INVENTORY** and you get one row per device — even if it got a new IP address since last
+time (it's recognised by its hardware ID, not its address) — showing when it was **first seen**,
+when it was **last seen**, how often, its **owner** and a **note**.
+
+- **Search** — type in the search box above the table (a name, an IP, part of a MAC, a vendor, an
+  owner, a site…) to filter.
+- Select a row and its **whole history** appears at the bottom: every IP it has used and every
+  network it has been on.
+- **SET OWNER** — who it belongs to (a person, a team, a department).
+- **EDIT NOTE** — a note or tag (the same note you see in DEVICE SCAN).
+- **EXPORT CSV** — the whole list as a spreadsheet, ready to use as an asset register.
+- **FORGET** — removes a device you've retired, and its history. (If it ever shows up again it
+  comes back as **NEW**.)
+
+**Where it's kept:** only on this computer, in one small private file in your home folder
+(`.netscout_inventory.db`) that only your user account can read. Nothing is sent anywhere. To wipe
+the whole inventory, close NetScout and delete that file.
+
 ### The everyday ones
 
 - **⭐ DEVICE SCAN** — lists everything on your network. Your main tool.
@@ -181,9 +344,15 @@ You don't need to learn all of these. Start with the ones marked **⭐**.
       provider redirecting mistyped web addresses, or a login page intercepting traffic).
     - **SPEED TEST** — measures your **download and upload speed** (takes about 20
       seconds) and tells you in plain words what that's enough for.
-- **PING** — asks one device "are you there?" and times the reply. The **TRACE ROUTE**
-  button shows **every stop on the way** to a website or device, with the delay at each
-  one — it points out where your internet provider starts and where things get slow.
+- **PING** — asks one device "are you there?" and times the reply — to the thousandth of a
+  millisecond, with the same output on every computer and in every language. The summary tells you
+  the typical time (**median**), the worst normal time (**p95**), how much it jumps around
+  (**jitter**) and a one-word **link quality**. The **TRACE ROUTE** button shows **every stop on
+  the way** to a website or device, with the delay at each one — it asks all the stops at the same
+  time, so it's done in seconds — and points out where your internet provider starts and where
+  things get slow. **PATH MTU** finds the biggest packet that gets through in one piece: 1500 is
+  normal, 1492 is typical for DSL/fibre logins, less means a VPN or tunnel is in the way (the classic
+  reason for "ping works but big downloads hang").
 - **INTERFACES** — the network connections on *this* computer (WiFi, cable, etc.).
 - **ROUTER SCAN** — a closer look at your router (the box your internet comes from). It also
   checks **"UPnP"**: a router setting that lets any program on your network open doors from
@@ -197,19 +366,19 @@ You don't need to learn all of these. Start with the ones marked **⭐**.
   it watches your network for you" mode. It keeps re-scanning (you choose how often with
   **WATCH EVERY … min**), and instead of just noticing new devices it tells you **everything
   that changed** since the pass before, in plain English:
-  - **a new device joined**, or one **left**;
-  - a device **opened a new port** (and it shouts louder if it's a risky one, like remote-desktop or Telnet);
-  - a device's **risk went up** (e.g. *LOW → HIGH*);
-  - a device's **maker suddenly changed** while keeping the same hardware address (a classic sign of spoofing).
+    - **a new device joined**, or one **left**;
+    - a device **opened a new port** (and it shouts louder if it's a risky one, like remote-desktop or Telnet);
+    - a device's **risk went up** (e.g. *LOW → HIGH*);
+    - a device's **maker suddenly changed** while keeping the same hardware address (a classic sign of spoofing).
 
   Each line is colour-coded by how much it matters (**ALERT / WARN / INFO**), and a little
   **trend line** shows whether the number of devices and risks is going up or down over time.
 
   **It can tell you even when NetScout is closed.** Pick how it reaches you:
-  - **Desktop pop-up** — on by default (untick *Desktop alerts* in the **Export ▾** menu to stop it).
-  - **A chat message** — paste a **Slack, Teams or Discord "incoming webhook" URL** into the
+    - **Desktop pop-up** — on by default (untick *Desktop alerts* in the **Export ▾** menu to stop it).
+    - **A chat message** — paste a **Slack, Teams or Discord "incoming webhook" URL** into the
     **ALERT WEBHOOK** box, and changes get posted straight into your chat.
-  - **E-mail** — tick *Guardian: e-mail alerts* in the **Export ▾** menu (your mail-server details
+    - **E-mail** — tick *Guardian: e-mail alerts* in the **Export ▾** menu (your mail-server details
     go in a small settings file, `~/.netscout_guardian.json`).
   Use the menu's *Guardian alerts: …* choice to decide how much to be told — everything, just
   things worth a look, or only act-now alerts.
@@ -225,7 +394,18 @@ You don't need to learn all of these. Start with the ones marked **⭐**.
 - **LIVE MONITOR** — watches your devices continuously and shows if a connection is
   slow or dropping. Press **STOP** when you're done.
 - **TOPOLOGY MAP** — draws a picture of your network: your router in the middle, every
-  device around it.
+  device around it, coloured exactly like the device list. *New in 3.0:*
+    - **Layouts:** **Rings**, **Groups** (one slice per device type, risk level or subnet — choose with
+    **Type / Risk / Subnet**) or **Grid**.
+    - **Zoom:** hold **Ctrl** and use the mouse wheel to zoom where the pointer is, or use **− / Fit / +**.
+    - **Move around:** **right-drag** (or middle-drag) to move the whole map.
+    - **Tidy it up:** **drag a device** to put it somewhere else; it stays there.
+    - **Find a device:** type an IP, name or brand in the map's search box. Matches light up, and **Enter**
+    jumps to the first one.
+    - **Details:** **click** a device to see everything NetScout knows about it.
+    - **More room:** **Expand** gives the map the whole window; **Esc** brings everything back.
+    - The lines only show *how each device is reached* (through your router). They are **not** the real
+    cables or switch ports, because a scan can't see those, so NetScout doesn't pretend to.
 - **PACKET INSPECTOR** — a simple version of the classic "Wireshark" / tcpdump tool, for
   seeing **what is actually travelling on your network**. Set how many **SECONDS** (and an
   optional **MAX PACKETS** cap) and press RUN; it **listens** and then shows a packet-by-packet
@@ -304,7 +484,8 @@ devices.
   an IP for the name behind it (reverse lookup). Set **TYPE** to a specific record (A, AAAA,
   **MX** for mail, **TXT**, **NS**, CNAME, SOA, PTR) or **ALL** for the common set, and
   optionally point it at a specific **RESOLVER**. It shows each record, its time-to-live, and
-  how fast the resolver answered.
+  how fast the resolver answered. **SPEED TEST** times your own DNS server against Cloudflare,
+  Google, Quad9 and OpenDNS and tells you whether switching would make websites open faster.
 - **WEBSITE HEALTH** — a quick check-up for a website. Enter an address and it reports whether
   it's up, how fast it responds, any redirects it goes through, its **security certificate**
   (and when it expires), and whether the recommended **security headers** are set — graded A–F.
@@ -358,14 +539,40 @@ devices.
 ### Turning devices on and off (new)
 
 - **POWER CONTROL** — press RUN to list your devices and how each can be powered. Pick one
-    in the list, then:
+    in the list — or **several**: hold **Ctrl** (or **Shift**) and click — then:
     - **WAKE UP** — switches a computer **on** over the network ("Wake-on-LAN"). Works on most
       computers plugged in **by cable**, once Wake-on-LAN is switched on in their settings.
+      NetScout then **waits until the computer really answers** and tells you (*"is AWAKE — it
+      answered 41 s after the wake-up packet"*), or what to check if it doesn't come up.
+    - **WAKE OFFLINE** — a computer that is **off** can't show up in a scan. This button adds the
+      computers NetScout has seen before but that are off right now (red dot, already selected) —
+      then press **WAKE UP**. Each one turns green when it's on.
     - **CHECK IN USE** — asks the computer whether **someone is using it right now**.
-    - **POWER OFF** / **RESTART** — shuts it down (or restarts it) after a short countdown
-      (**DELAY**, 30 seconds by default). NetScout always checks whether it's in use first and
-      asks you to confirm. Anyone at that computer gets a warning message.
+    - **POWER OFF** / **RESTART** — shuts it down (or restarts it) after a countdown
+      (**DELAY**). NetScout always checks whether it's in use first and asks you to confirm.
+      Anyone at that computer gets a warning message. Afterwards NetScout **watches until it
+      has really gone off** (its dot turns red) or has restarted.
+    - **DELAY** — type seconds (`30`), a duration (`10m`, `1h30`) or a **time** (`19:00`) —
+      *"POWER OFF … at 19:00 (in 3 h 12 min)?"*. Up to 24 hours ahead.
     - **CANCEL OFF** — changed your mind? This stops a shutdown during the countdown.
+
+    With **several selected**, NetScout asks **once** for all of them. Anyone **using** their
+    computer right now is **left running**, and anything that can't be switched off (a phone, a
+    TV) is skipped — the question tells you which.
+
+    **Type the login once (v1.6.0).** The **WINDOWS LOGIN** field: enter an admin user name and
+    password for your PCs and press **SAVE LOGIN**. NetScout stores it encrypted and signs in to
+    each machine for you from then on — you never type it again, and nobody has to remember it.
+    - On a company **domain**: leave it blank. NetScout uses the Windows account *you're* signed
+      in with, so there's nothing to store.
+    - On a **workgroup / home network**: use the **same** admin user name and password on every
+      machine (the setup script below can create it), then save that one login here.
+
+    **Set each machine up once.** Ask for the **NetScout-RemotePower-Setup** script. You run it a
+    single time on each PC or server (right-click → Run as administrator). It permanently switches
+    on remote power control, and can also make a machine **shut itself off** at a set time (e.g.
+    20:00) or once it's been idle — no login, no command, great for servers that waste power after
+    their job is done. It survives reboots, so you never repeat it.
 
     **Important:** this only works on computers **you're in charge of**:
 
@@ -379,7 +586,8 @@ devices.
       the server **off**, **restart** it, **power it on**, or **hard power-cycle** it even when the
       server itself is hung — the POWER ON and HARD POWER CYCLE options are on the right-click menu.
       It asks for the BMC's address and login when you use it — nothing is stored, and the password
-      is passed straight to the controller, never shown or written to the command line.
+      is passed straight to the controller, never shown or written to the command line. With IPMI,
+      **CHECK IN USE** asks the controller whether the server is **on or off**.
 
     Phones, TVs, cameras and smart gadgets can't be switched off over the network — no app
     can do that, and NetScout tells you so. The computer (or the BMC) itself checks your
@@ -416,13 +624,16 @@ changes a machine you're genuinely in charge of.
 
 ### Seeing (and rolling out) the savings — POWER SAVER (new in v1.4.0)
 
-- **POWER SAVER** — press RUN and NetScout estimates **how much power (and money) is wasted** by the
-  machines left on after hours — worst offenders first. Set **IDLE WATTS** and **PRICE /kWh** to your
-  own figures (the defaults are a typical PC and a Swiss electricity price); the result is clearly an
-  estimate, not a meter reading.
+- **POWER SAVER** — press RUN and NetScout shows **exactly what the machines left on after hours cost**
+  — **per hour, per night, per week, per month and per year**, per device and per type, worst
+  offenders first. **New in v1.6.0:** pick **any currency** in **CURRENCY** (CHF, EUR, USD, GBP, JPY …
+  160+ of them); switching converts your price at the European Central Bank's daily rate. Set **PRICE
+  /kWh** to your own electricity price and leave **IDLE WATTS** on **auto** (typical figures per type:
+  desktop 50 W, laptop 12 W) or type one number for all. Your choices are remembered, and the
+  DASHBOARD uses them too. It's an estimate, not a meter reading.
 - **SAVE DEPLOYMENT PACK** — writes a folder of ready-to-use files so your IT team can set the whole
   fleet at once instead of one PC at a time: a **Windows PowerShell script** (sleep + nightly shutdown
-  + the IT-management fix, all reversible with `-Undo`), a **Linux** equivalent, a **Group Policy**
+    + the IT-management fix, all reversible with `-Undo`), a **Linux** equivalent, a **Group Policy**
   how-to, and a plain-English **root-cause guide**. Start with `README.txt` in that folder.
 
 ### The weekly health report — HEALTH REPORT (new in v1.5.0)
@@ -482,6 +693,17 @@ As always, only scan networks you own or are responsible for.
        page or app (often under *Network › ONVIF*). This is not your Windows password.
     3. Press **RUN**. The picture appears; click it once if the keys don't respond.
 
+    Don't know the camera's address? Press **FIND CAMERAS** — NetScout lists the cameras on your
+    network; click one and its address is filled in for you.
+
+    **New in v1.6.0:** after logging in, NetScout shows what the camera is (**model, firmware,
+    its clock** and its video streams) and runs a **security check** on it — for example whether
+    its video can be watched **without a password**, or its clock is wrong. Problems also show in
+    the line under the picture and on the **SECURITY** tile.
+    - **1** to **9** — go to the camera's saved positions (**presets**). **Ctrl+1** to **Ctrl+9**
+      saves where it's pointing now.
+    - **P** or **SAVE PICTURE** — keeps the picture as a photo in your *Pictures › NetScout* folder.
+
     It works with any camera that supports **ONVIF** (most security cameras do). The camera checks
     the login itself on every picture and every move, so this only works on cameras you have the
     password for — running NetScout as administrator doesn't change that, and that's the point.
@@ -512,14 +734,12 @@ usually business-grade version. If you don't have one, skip these three.*
 - **⭐ SWITCH X-RAY** — the whole picture of a managed switch in one read. Type the switch's
   address into the **SWITCH** box (leave it empty to ask your router) and it shows you two
   things:
-  1. **Cable health** — every port, flagging any faulty cable, including the sneaky kind that
+    1. **Cable health** — every port, flagging any faulty cable, including the sneaky kind that
      still works but is **secretly running ten times too slow** because a wire inside is broken.
-  2. **A port map** — *which device is plugged into each port*, named from your last scan (so
+    2. **A port map** — *which device is plugged into each port*, named from your last scan (so
      you see "Leon-ThinkPad on port 3", not just a number), along with its **VLAN**. Busy
      uplink ports (the ones leading to the rest of the network) are marked so they don't clutter
      the view. It's all **read-only** — NetScout only *asks* the switch, it never changes it.
-- **DHCP CHECK** — makes sure only one box is handing out addresses on your network.
-  Two is a problem and causes random connection failures.
 - **DHCP CHECK** — makes sure only one box is handing out addresses on your network.
   Two is a problem and causes random connection failures.
 
@@ -532,6 +752,467 @@ usually business-grade version. If you don't have one, skip these three.*
 - **MAC PRIVACY** — creates a random serial number for your computer so it's harder to
   track you by your device. (It changes how your computer appears on the network — it
   does **not** hide your internet address or make you invisible.)
+
+---
+
+### Your data is safe — even if the power goes out (new in v1.6.0)
+
+Everything NetScout remembers (your notes and tags, approved devices, scan profiles, the Guardian
+settings, the scan history, the action log, the asset inventory) is saved **all-or-nothing**: a crash,
+a power cut or a full disk can't leave a half-written file behind. NetScout also keeps the **previous
+good version** of each file in a hidden folder called **`.netscout_safe`** in your user folder. If a file
+ever gets damaged, NetScout **repairs it automatically** from that copy and tells you in one line
+("DATA SAFETY: … was damaged - restored from backup") — the damaged file is kept there too, never
+deleted. Two NetScout windows saving at the same moment no longer overwrite each other.
+
+The **email password** for Guardian alerts is stored **encrypted** on Windows (only your Windows account
+on this PC can read it). If you'd rather not store it at all, set the environment variable
+**`NETSCOUT_SMTP_PASS`** and NetScout uses that instead, without ever writing it to disk.
+
+### ⭐ The Security Edition tools (new)
+
+These live in the **SECURITY** group at the top of the left side, in this order: Security Overview, Threat
+Intelligence, Incident Center, Vulnerability Management, Asset Security, Background Watch (Guardian), Network
+Security, Threat Hunting, Posture & Compliance, Automation, Evidence & Audit, Security Settings. None of them changes anything on
+your network — they look, judge, and tell you. Each problem shows **two things**: how **bad** it is
+(CRITICAL → INFO) and how **sure** NetScout is:
+
+- **confirmed** — NetScout saw it directly (for example, a port that answered);
+- **suspected** — very likely, but worth checking (for example, *"this version has a known hole"* —
+  the maker may have fixed it without changing the version number);
+- **unverified** — a hint only.
+
+**SECURITY OVERVIEW** — press **Run** and get your network's grade and every problem, worst first,
+with how sure NetScout is. Problems don't pile up: running it again updates the same list.
+It now also checks the software your devices announce against the official lists of known
+security holes (**NVD**) and holes that are **actively being exploited** (**CISA KEV**). No internet?
+It uses the copy it saved last time — and **IMPORT FEED** loads a list downloaded on another computer.
+
+- **VERIFY FINDING** — you checked a problem yourself? Type its **#** number and say *confirmed*,
+  *false positive*, *not applicable* (e.g. "the maker fixed it already") or *resolved*. Only then does
+  NetScout call something *confirmed*. Your reason is kept.
+
+**INCIDENT CENTER** — when something needs real follow-up, make it an **incident**: a case file with an
+owner, notes, a timeline, saved evidence (with a fingerprint, so any later change to it is noticed),
+and what was done to fix it. **CLOSE** only works when everything is really handled. If someone has to
+**cut a device off** (containment), that needs an ADMIN, a written plan for how to **undo** it, and a
+separate yes — and the undo has to be done before the case can close.
+
+**NETWORK SECURITY** — the bigger-network checks:
+
+- **switches and VLANs** — reads managed switches over **SNMPv3** (the version with a password; press
+  **SNMPv3 LOGIN** once) and shows which "virtual networks" (VLANs) each port is in;
+- **ZONES** — tell NetScout which networks must stay apart (e.g. *guests* must not reach *servers*),
+  and it tests whether they really are;
+- **firewall** — whether this computer's firewall rules leave risky doors open to everyone;
+- **rogue DHCP** — a second box handing out internet settings (often a home router plugged in the wrong
+  way round). **APPROVE DHCP** marks your real one;
+- **rogue Wi-Fi** — an unknown radio using your Wi-Fi name, or a look-alike name (*Company_WiFi* vs
+  *Company-WiFi*). **APPROVE WIFI** marks your real ones;
+- **DNS** — whether your internet "phone book" is being tampered with.
+It only **reports** these — it never attacks, blocks or kicks anyone off.
+
+**THREAT HUNTING** — set **LISTEN** (e.g. 60 seconds) and press **Run**. NetScout listens quietly to *who
+talks to whom* on your network — never to what they say — and looks back over the last 24 hours for
+patterns worth a look: a device "checking in" with the same internet address every minute, one computer
+trying to get into lots of others, someone scanning ports, old unencrypted logins (FTP, Telnet), odd DNS
+lookups, or a very big upload. Each one explains **what it means** and the harmless reasons it could have
+(update programs check in regularly too!). Run NetScout **as administrator** to see the whole network's
+traffic; without that it looks at this computer's own connections — and then even tells you **which
+program** made each one. **HISTORY** shows the busiest devices and new internet addresses; **APPROVE** tells
+NetScout a server is fine so it stops mentioning it.
+
+**POSTURE & COMPLIANCE** — your network's **security score from 0 to 100**, split into nine areas
+(network, servers, devices, Wi-Fi, firewall, known security holes, passwords, monitoring, backups). Every
+point you lost is listed with the reason, so you know exactly what to fix. Next to the score — but **not
+mixed into it** — it shows **coverage** (how much was actually checked) and **confidence** (how much to trust
+the score). If too little was checked, it shows **no score** rather than a misleading good one, and tells you
+which tool to run. **ATTEST** asks the questions a scanner can't answer (*Do you have backups? Is one kept
+off-site? Did you test restoring?*) — be honest, it's your own check-up. At the bottom is a check-list based on
+the well-known **CIS Controls** (PASS / FAIL / not checked) — a self-check, not an official certificate.
+
+**BACKGROUND WATCH got smarter (Advanced Guardian)** — it now **remembers your network for months**.
+It tells you about a device that has **never** been here before, a service that suddenly appears or
+disappears, a device online at an unusual hour, or the router's identity changing. Related changes are
+grouped (*"port 23 opened on 4 devices at once — find the common cause"*). A problem that keeps going
+gets **escalated** instead of messaging you every 5 minutes, and **Export → Guardian health check** tells
+you if the watch itself has a problem (computer asleep, alerts not arriving). It never calls anything
+an attack — unusual isn't the same as bad, and it always says what the harmless reason could be.
+
+**THREAT INTELLIGENCE** — the lists of known security holes NetScout checks against: how fresh they are,
+whether NetScout may download updates (**ONLINE ON/OFF**), and every match — the ones being **actively
+exploited** right now first.
+
+**VULN MANAGEMENT** — your to-do list of security holes, oldest and most urgent first, with a **fix-by date**
+for each (a week for the dangerous ones) and **OVERDUE** in red when it's late. **VERIFY** and **OPEN
+INCIDENT** work on the **#** numbers.
+
+**ASSET SECURITY** — every device you own with its own **score out of 100** and its problems; **DETAILS**
+shows everything about one device, with how to fix it.
+
+**AUTOMATION** — have NetScout check your network **by itself**, every day or week, even when the app is
+closed. **SCHEDULE** shows the one line to paste (as admin); you only get an e-mail when something **new and
+serious** turns up. **RUN NOW** does it right away.
+
+**EVIDENCE & AUDIT** — proof of who did what: the action log (checked for changes), every incident's
+evidence (checked too), and your ATTEST answers. **EXPORT** saves it all for an auditor.
+
+**SECURITY SETTINGS** — who may do what on this PC, which networks NetScout may look at (**SCOPE**),
+whether your saved passwords are really protected, and **BACK UP DATA**: everything NetScout knows, saved
+into one checked zip file. To restore it, unzip it into your home folder.
+
+**ACTION LOG → VERIFY INTEGRITY** — every action NetScout takes is written down and chained together,
+so if anyone edits or deletes a line, NetScout notices.
+
+**Who may do what (VIEWER / OPERATOR / ADMIN)** — on the SECURITY OVERVIEW screen. A VIEWER only looks;
+an OPERATOR can record verdicts, work incidents, approve servers and answer ATTEST; only an ADMIN can switch machines off or approve
+containment. NetScout also only works inside the networks you've **allowed** (your own, by default).
+
+### ⭐ NetScout 4.0 — Network Intelligence (new in 4.0)
+
+4.0 adds nine new tools. Together they let NetScout look after a **whole** network: several subnets,
+your switches, how fast things are, what's normal, and which security problems are really fixed. You can
+use as many or as few of them as you like. None of them changes anything on your network by itself.
+
+#### SUBNETS & SCOPE — tell NetScout which networks it may scan (RECON)
+
+DEVICE SCAN looks at the network your computer is on. Offices often have more networks than that, for
+example a server network or a camera network. **SUBNETS & SCOPE** is where you list them.
+
+1. Press **ADD RANGE** and type the network, for example `10.0.20.0/24`, and give it a name. Only
+   private networks are accepted, or the ones your company listed under SECURITY SETTINGS › SCOPE.
+   NetScout refuses public internet ranges.
+2. **EDIT** lets you change a range:
+    - Pick the **interface** to use (if your computer has several network ports).
+    - Turn on **polite** mode, which is slower and gentler on old equipment.
+    - Set a **time limit** for how long one range may take.
+3. Press **SCAN RANGES**, choose which ranges (or `all`), and **read the summary** before you say yes. It
+   shows exactly how many addresses will be checked, through which interface, with which limits, and
+   anything that will *not* be scanned and why.
+4. **STOP** cancels cleanly. A stopped or failed range never counts a device as "gone".
+
+Each range shows how many devices are on it and how its last scan went. A device keeps its history when
+its IP changes, because NetScout recognises it by its MAC address. **Likely offline** only appears after
+two complete scans missed it **and** it hasn't answered for 30 minutes. One missed scan says
+**unconfirmed**.
+
+#### DEVICE IDENTITY — what is each device, and how sure is NetScout? (HOME)
+
+Every device gets a **type, vendor, model, operating system and name**, each with how sure NetScout is
+about it:
+
+- **high:** several independent signs agree
+- **medium:** one good sign
+- **low:** only a hint, such as a MAC prefix or a TTL
+- **unknown:** NetScout found nothing, so it doesn't guess
+
+- **EXPLAIN** shows the evidence **for and against**, with where it came from. For example: port 9100 is
+  open (tcp-connect); the printer said its model over IPP; but its TTL looks like network gear. Below that
+  is everything NetScout observed, and when.
+- **CORRECT** fixes a wrong answer. You have to say why. Your correction is shown from then on, and the
+  original evidence stays underneath. If a later scan strongly disagrees, NetScout points it out.
+  **UNDO CORRECTION** takes it back.
+- **HISTORY** shows every change. **MERGE** joins two records that are really the same device.
+- **SHOW** filters the list: unknown / low / corrected / likely offline / one range / any text.
+
+#### SWITCHES & PORTS — read your managed switches (DIAGNOSE)
+
+If you have managed switches (the kind with a web page and SNMP), NetScout can **read** them. It never
+changes anything on a switch.
+
+1. **ADD SWITCH:** type its IP address and pick the SNMP version.
+    - **Version 3** is the safe one: you type a user name and password, and every answer is checked for a
+     signature.
+    - **Version 2c / 1** work too, but NetScout warns you first. Those versions send their "community"
+     (a kind of password) over the network unprotected. NetScout keeps it in your computer's secure
+     storage and never shows it again.
+2. **POLL** reads the switch.
+3. **PORTS** shows each port:
+    - whether it's up, its speed and duplex (**half** duplex is shown in red, because it usually means a
+     problem)
+    - its VLAN, traffic in and out, and new errors since the last poll
+    - how many devices were seen behind it
+    - what's plugged in (LLDP/CDP) and PoE power
+    - **n/a** means the switch doesn't offer that information. It never means zero.
+4. **FIND DEVICE:** type an IP or MAC and NetScout tells you where it's plugged in, **and how it knows**:
+    - **confirmed:** the device announced itself.
+    - **inferred:** its address was learned on a port with only one or two devices.
+    - **behind an uplink:** it was seen on a port that leads to another switch, so NetScout won't claim it's
+     plugged in there.
+5. **LINKS** lists the connections between switches and devices, keeping confirmed and inferred apart.
+
+#### PERFORMANCE — is the network fast and up? (MONITOR)
+
+**ADD MONITOR** watches one thing at a time:
+
+- **ping** a host
+- your **gateway** (router)
+- a **DNS** server
+- a **TCP** port of a service (e.g. 443 on your intranet)
+- a website over **HTTP(S)**
+- a **switch port's** traffic
+
+Each monitor has its own interval. Press **START / STOP** to run them; the Reaper says **WATCHING** while
+they do. Monitors run while NetScout is open.
+
+- The list shows each monitor's latest reading, 1-hour and 24-hour averages, the p95 and availability.
+- **DETAILS** draws the last readings as a small graph (× marks a failed check).
+- **unavailable** means NetScout couldn't measure, and **stale** means there's no recent data. Neither
+  counts as an outage.
+- **What might explain it** suggests causes as **hypotheses**, never as facts. For example: "outside
+  targets are slow while the gateway is fine, which points upstream (your internet line)".
+
+#### ANOMALIES — what's unusual compared with normal? (MONITOR)
+
+NetScout learns what's normal for **your** network. Where it can, it compares the same hour on earlier
+weeks, so a busy Monday morning isn't "unusual". Every anomaly shows its numbers, for example
+*"latency 95 ms now, usually 11 ms (4 values over 28 days) — 85 spreads higher than normal"*.
+
+- New monitors stay in **LEARNING** until there's a day of history.
+- **EXPLAIN** shows the evidence. **INVESTIGATE** opens an incident with the numbers attached.
+- **ACKNOWLEDGE** if you've seen it, **SUPPRESS** for a few hours with a reason (e.g. "nightly backup"),
+  **RESOLVE** with a note.
+- It also warns when your **gateway's MAC address changes**. That's normal if the router was replaced,
+  and it's also what an ARP-spoofing attack looks like, so check. Only alerts like that make the Reaper
+  show THREAT.
+
+#### VULN REMEDIATION — follow a security hole until it's really fixed (SECURITY)
+
+**ASSESS** checks the software each device was seen running against the official list of known holes
+(the NVD). It marks how sure it is:
+
+- **confirmed:** the version came from a trusted source, such as an SNMPv3 read or a version you typed
+  in with **ADD VERSION**.
+- **possible:** the version came from a "banner" a program shows to everyone. That's not proof, because
+  Linux distributions often fix holes without changing the version number.
+- **unverified:** the version is unknown.
+
+Records marked **KEV** are being actively exploited (from the US agency CISA's list). Fix those first.
+The list is already sorted by **priority**, and each row says why.
+
+When you've fixed something, press **REMEDIATED** and say what you did. The record stays *"remediation
+pending"* until the next **ASSESS** actually **sees** a fixed version. Only then does it say
+**VERIFIED FIXED**. If the old version is still there, it says **STILL VULNERABLE**.
+
+**DATA** imports the CVE lists for offline networks, and *end-of-life* data (NetScout only says something
+is end-of-life when you've imported that information). It also exports the list as CSV or JSON.
+
+#### PLAYBOOKS — a calm, step-by-step response (SECURITY)
+
+Six ready-made responses: unknown device, gateway MAC changed, service down, slow network, an actively
+exploited vulnerability, and switch-port errors. **START** one and NetScout does the **READ** steps,
+gathering the facts. Then it waits for you:
+
+- An **ACTION** step is something only **you** do, like unplugging a device, blocking it, or restarting a
+  service. Press **APPROVE** and type the exact target (e.g. the IP) to confirm. Then do it, and press
+  **DONE / FAILED** to record whether it worked. NetScout never does it for you.
+- The **VERIFY** step checks with fresh data that it worked. If not, it says so. Fix it, then press
+  **VERIFY AGAIN**.
+
+**TIMELINE** shows who did what and when, failed attempts included.
+
+#### REPORT CENTER — reports to hand out (HOME)
+
+**GENERATE** makes one of eleven reports as **PDF, HTML, CSV or JSON**. Each report says when it was made,
+what it covers, how fresh its data is, and what it can't show. Reports never contain passwords or SNMP
+communities.
+
+The eleven reports:
+
+- asset inventory
+- subnet coverage
+- device identity
+- switches and ports
+- performance
+- anomalies
+- vulnerabilities
+- remediation progress
+- playbooks
+- data health
+- then and now (new in 4.1, see below)
+
+#### DATA & BACKUPS — keep the 4.0 data safe (MANAGE)
+
+- NetScout makes a **verified backup every day** by itself. **BACK UP NOW** makes one right away.
+- **VERIFY** checks a backup is intact and unchanged.
+- **RESTORE** puts a backup back. You have to type RESTORE, and NetScout first backs up what you have
+  now, so nothing is ever lost.
+- **CHECK & REPAIR** checks the database, joins duplicate devices and tidies up after a crash.
+- **EXPORT / IMPORT** moves the data to a new computer. Passwords are never exported, so you type them
+  again there.
+
+### ⭐ NetScout 4.1 — the Reaper wakes up, Guardian keeps watch (new in 4.1)
+
+The same tools as 4.0, with new buttons in the 4.0 workspaces and a Reaper who really works.
+
+#### The Reaper
+
+- The Reaper moves **properly** now: hood, skull, jaw, eyes, arm, hand, scythe and robe each have their
+  own motion. Every tool has its own way of working. DEVICE SCAN sweeps the room, PORT SCAN taps one
+  target after another, TRACEROUTE follows the real hops.
+- He reacts only to **real** things NetScout finds: a new device, a risky port, an alert, a finished
+  backup. He never makes something up.
+- When you leave the computer, he slows down and later goes into a quiet watch. Touch the app and he
+  wakes up.
+- **View ▾ › Reaper: calm / normal / lively** sets how much he moves. **Reduce motion** still stops him
+  completely, and the note under his header says why.
+
+#### Seeing more devices at once (new in 4.1.1)
+
+**New in 4.1.2:** SETTINGS opens the scan settings in a small **Scan settings** window beside the device list instead of above it, so the list keeps its full height while you change them. Drag the window wherever it is out of your way; it reopens there. DONE, Esc or Enter closes it. **View › Scan settings…** and **Ctrl+,** open it too, also with BIGGER TABLE on.
+
+- In **DEVICE SCAN**, the settings you set once (how often LIVE MONITOR and BACKGROUND WATCH check, the alert
+  webhook, extra sites, saved profiles) are folded behind **SETTINGS ▾**, so the device list has more room.
+  Click it to see them again. The short line next to it tells you what they're set to.
+- **BIGGER TABLE ▴**, at the top right of the list (or **Ctrl+B**), hides the four number tiles and the
+  options, so the list fills the window. **NORMAL VIEW ▾** brings them back. NetScout remembers which one
+  you like.
+- **The mouse wheel** scrolls the list three rows at a time, wherever the mouse is over the list, and it
+  works with laptop touchpads too. **Shift + wheel** scrolls sideways to the columns on the right.
+
+#### Switches: encryption and history (SWITCHES & PORTS)
+
+- **SNMPv3 can be encrypted now (AES).** When you add a switch or log in with SNMPv3, NetScout asks for
+  the privacy (encryption) password. AES is the only choice. If the switch is set to DES, change it to AES
+  on the switch, because DES is broken and NetScout won't use it.
+- **MAC TABLE** shows which device is plugged in where: *confirmed* or *inferred*. Devices that keep
+  jumping between ports are flagged.
+- **HISTORY** shows what happened on a port: cable plugged or unplugged, port switched off, speed changes,
+  new devices, devices moving.
+
+#### Device identity: more clues (DEVICE IDENTITY)
+
+- NetScout now also reads what a device says about itself in its **SSH greeting**, its **web page**, and
+  its **TLS certificate**. These clues help, but on their own they never count as "sure".
+- **DHCP LISTEN** listens for a few minutes while devices ask for an IP address. Windows, Android and
+  macOS each ask in their own way, and that tells NetScout a bit more about devices it already knows.
+    - It only **listens**. It never answers or sends anything.
+    - It needs administrator rights.
+
+#### Vulnerabilities: what to do (VULN REMEDIATION)
+
+- **DETAILS** now has **WHAT TO DO**. Each step comes with where it comes from: the official CISA
+  instruction, the first fixed version, the vendor's advisory page, or "this version gets no more
+  security fixes".
+- **DATA › lifecycle** downloads end-of-life dates from endoflife.date for the software NetScout has seen.
+
+#### Guardian: it notices more (ANOMALIES)
+
+- A monitor that fails **5 times in a row** is flagged right away, even a brand-new one.
+- **DNS lookups that fail now and then** (more often than usual), **on-and-off failures** through the day,
+  and **a slow, steady slowdown** over days are flagged too.
+- **Configuration changes.**
+    - Your computer's DNS servers changed while you stayed on the same router. That can happen after a
+      router change, and it's also what DNS hijacking looks like.
+    - A switch got new firmware, a new VLAN, or a port moved to another VLAN.
+    - A risky port (Telnet, RDP, file sharing…) answered on a device for the first time.
+- A change stays on the list until you **ACKNOWLEDGE** or **RESOLVE** it. **CHANGES** shows the whole
+  history, with exactly what changed.
+- **FALSE POSITIVE**: if something isn't a problem, say why. If it happens again in the next 30 days,
+  NetScout still records it, but takes it less seriously.
+
+#### PERFORMANCE: the long view and the background service
+
+- **DETAILS** now shows a monitor's **trend** (is it slowly getting worse?) and **this week against last
+  week**.
+- **SERVICE** — keep NetScout watching when the window is closed:
+    - **start** runs it now, until you log out. **stop** stops it.
+    - **install** starts it every time you log in. NetScout shows you exactly what it will set up and asks
+      first. **uninstall** removes it again.
+    - It runs your monitors, the anomaly checks, switch polls, the daily backup and scheduled reports.
+    - It **only reads**: it never switches anything off, never blocks, never changes a switch. It also
+      opens no network connection for itself.
+    - While it runs, the app shows its results and doesn't measure a second time.
+
+#### INCIDENT CENTER: actions
+
+- **ACTIONS** adds tasks to an incident: what has to be done, by whom, by when.
+- If a task would **disrupt** something (switching off a port, a PC, a service), an **ADMIN** must
+  approve it first.
+- When it's done, say what happened. Someone then **verifies** it. If it doesn't work, it goes back to open.
+- An incident can only be closed once every task is verified or cancelled.
+
+#### REPORT CENTER: then and now, on a schedule
+
+- **THEN AND NOW** compares this week (or any number of days) with the one before: devices, new devices,
+  anomalies, vulnerabilities, fixes, configuration changes, and each monitor's speed and availability.
+- **SCHEDULE** saves a report regularly into a folder, for example every Monday. Each time it makes a
+  **new** file, so nothing is ever overwritten.
+
+#### DATA & BACKUPS: restores are double-checked
+
+After a **RESTORE**, NetScout checks that the database is intact and that every table holds exactly what
+the backup had. If anything doesn't match, it **puts your previous data back** by itself and tells you why.
+
+### ⭐ NetScout 5.0 — knowing exactly what answers (new in 5.0)
+
+5.0 makes NetScout say exactly *what* answers on each device, and how sure it is.
+
+#### PORT SCAN: two new columns
+
+- **PRODUCT / VERSION** names the program that answered, for example *OpenSSH 9.6p1* or *Apache httpd
+  2.4.58*. If the program doesn't say its version, NetScout doesn't make one up.
+- **IDENTIFIED** says how sure NetScout is:
+    - **confirmed**: the service proved what it is.
+    - **probable**: the answer matches what NetScout knows, but the proof wasn't complete.
+    - **assumed**: the port gave nothing to go on. NetScout only shows the port's usual name, at 20%.
+    - **unknown**: something answered, but NetScout doesn't recognise it. It won't guess a name.
+
+Click a row to see the evidence in the DETAIL line. A row marked **unexpected service** means something
+other than the usual program answers on that port, for example SSH on 443. That's worth a look.
+
+A port can show up twice, once as TCP and once as UDP (DNS on 53 does). Those are two different services.
+
+#### The operating system: one verdict, with reasons
+
+A device's detail now shows the operating system **and a status**: *identified*, *probable*, *conflicting*
+(the clues disagree) or *unknown*. NetScout collects the clues (how the device answers network packets, what
+its services say about themselves, Windows' own version number from file sharing, what smart TVs and
+speakers report) and lists every clue for and against. On the command line, `python3 netscout.py identify
+192.168.1.20` shows the whole reasoning.
+
+If you see **conflicting**, two kinds of clues point to different systems. For example, a Linux machine might
+be running a program that imitates Windows. NetScout tells you rather than picking one.
+
+#### TOPOLOGY MAP: real links
+
+Press **Links** in the map toolbar to show the connections NetScout can actually see:
+
+- solid lines are **Confirmed**: your switches reported the neighbour;
+- dashed lines are **Inferred**: a switch's address table, the router, a traceroute, or traffic NetScout
+  recorded;
+- **Unknown** lines are drawn too, with a note saying why.
+
+Traffic between two devices means they talk to each other. It doesn't mean there is a cable between them.
+
+#### Switches: type the community
+
+NetScout no longer tries "public" and "private" by itself, because that's guessing a password. Type your
+switch's community in **SWITCH X-RAY › COMMUNITY**. If your network really uses "public", you can allow it
+once in **NETWORK SECURITY › SNMP 'PUBLIC'**.
+
+#### What works on this computer?
+
+**View › What works on this computer…** lists each feature for Windows, macOS and Linux, what it needs (for
+example administrator rights or a tool that isn't installed), and whether it works on *this* computer right
+now.
+
+### Switching computers off from NetScout — the one-time setup (Company & GitHub versions)
+
+Each version comes with a **NetScout-RemotePower-Setup** folder. Run the right part **once** on each
+computer you want to be able to switch off:
+
+- **Windows computers:** right-click **Setup-NetScout-RemotePower.bat** → *Run as administrator* →
+  option **1**. *Company version* (office with a Windows domain): that's all — NetScout uses your own
+  sign-in. *GitHub version* (home / small office): also option **4** (one shared admin account), then
+  type that login into NetScout once and press **SAVE LOGIN**.
+- **Linux computers and Macs:** first, on the computer running NetScout, make a key once by typing
+  `ssh-keygen -t ed25519` in a terminal (press Enter at every question). Then on each Linux machine or
+  Mac: `sudo bash netscout-remotepower-setup.sh` → option **1** → paste the key it asks for. In NetScout
+  choose method **SSH** and user **netscout-power**. That account has no password, only your key opens it,
+  and it can do exactly one thing: shut the computer down.
+- Both setups also have **2** (switch off every day at a set time) and **3** (switch off after being idle) —
+  great for servers that only work for an hour. **7** undoes everything.
 
 ---
 
@@ -548,7 +1229,8 @@ In the DEVICE SCAN list, **right-click any device** for:
   if you spot something suspicious. **RECONNECT** puts it back. (This needs a managed
   switch and its password — see Step 7 — so not everyone can do it, which is the point.)
 - **WAKE UP / CHECK IF IN USE / POWER OFF / RESTART / CANCEL** — the same power actions as
-  the POWER CONTROL tool, right from the device list.
+  the POWER CONTROL tool, right from the device list. With several devices selected, they act on
+  all of them (the menu says *"(3 selected)"*).
 
 ---
 
@@ -598,12 +1280,28 @@ all it means.
   NetScout for the **NetScout-Folder** version (a .zip): unzip it and run **NetScout.exe**
   inside. That version works on PCs where antivirus or company settings block the
   single-file one. NetScout needs **64-bit Windows 10 or 11**.
-- **POWER OFF says "Access denied".** → You need an administrator account on that PC. That's
-  Windows protecting it — working as intended.
+- **POWER OFF / RESTART failed (and the Action Log says why).** → NetScout now shows the reason
+  in the pop-up *and* in the ACTION LOG. The usual ones, on a home/office (workgroup) network:
+    - *"Access denied"* → you need an **administrator** account on that PC (the same user name and
+      password you use on your own, or a domain admin).
+    - *"No usable reply / refuses remote shutdown"* → on **that** PC, allow **File and Printer
+      Sharing** (and "Remote Shutdown") through its firewall, and — the piece people miss on a
+      workgroup PC — set `LocalAccountTokenFilterPolicy = 1` under
+      `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, so your admin rights
+      work *remotely*. (One command on the target, as admin:
+      `reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f`.)
+    - Or the PC was simply **off / asleep** — nothing to do.
+- **WinRM power action failed.** → WinRM isn't set up on the target. On **that** PC, as
+  administrator: `Enable-PSRemoting -Force`. Then on **your** PC, trust it:
+  `Set-Item WSMan:\localhost\Client\TrustedHosts -Value <that PC's IP>`. You still need admin
+  rights on the target. If you'd rather not set WinRM up, use the **WINDOWS** method instead.
 - **WAKE UP did nothing.** → Wake-on-LAN must be switched on in that computer's BIOS/UEFI
   and network settings, and it usually needs to be plugged in by cable.
 - **THREAT MONITOR says it can't read the logs (Linux).** → Start NetScout with `sudo`, or
   ask your administrator to add you to the "adm" group.
+- **Scans or pings behave oddly on a heavily locked-down PC.** → NetScout pings through the
+  operating system's own ping interface. If a security product gets in the way, set the environment
+  variable **`NETSCOUT_ICMP=cmd`** and NetScout uses the classic `ping` program instead.
 - **TRACE ROUTE says no traceroute program was found (Linux).** → Install it once:
   `sudo apt install traceroute` (Debian/Ubuntu) or `sudo dnf install traceroute` (Fedora).
 - **SPEED TEST or INTERNET CHECK fails at work.** → Company firewalls sometimes block speed
@@ -622,18 +1320,25 @@ secretly knock devices off WiFi, fake your identity, or make you "untraceable" (
 not a real thing, and the app will tell you so honestly rather than pretend). It can only
 switch off computers whose owner gave you the rights to — the computer itself checks.
 
+The 4.0 tools follow the same rules. They only scan the networks you listed, they only **read** your
+switches, and in a playbook every change is yours to make. When NetScout isn't sure, it says
+*unknown*, *possible* or *unavailable* instead of guessing.
+
 So: explore freely, it's safe. Only point it at networks that are yours to look after.
 
 ---
 
 ## The 30-second summary
 
-1. **Double-click** NetScout to open it.
-2. Click **DEVICE SCAN**, then **RUN** — see everything on your network.
+1. **Double-click** NetScout to open it — it opens on the **DASHBOARD**, your network at a glance.
+2. Press **SCAN NOW** (or click **DEVICE SCAN**, then **RUN**) — see everything on your network.
 3. Turn on **BACKGROUND WATCH** to get warned about new devices.
 4. **Right-click** any device for notes, approval, or to disconnect it.
 5. Everything that only *looks* is 100% safe — the few things that *change* something
    will warn you first.
+6. **ASSET INVENTORY** remembers every device you've ever seen — who owns it, every IP it's used.
+7. *(4.0)* Bigger network? List your networks in **SUBNETS & SCOPE**, watch them in **PERFORMANCE**, and
+   follow security holes to a **verified** fix in **VULN REMEDIATION**.
 
 That's really all you need. Welcome aboard. 🖤
 
@@ -641,17 +1346,17 @@ That's really all you need. Welcome aboard. 🖤
 
 ## Downloads
 
-You **don't need any of these** to use the NetScout app (the skull icon). They're only for
-people running the `.py` files directly, or building the app themselves.
+You **don't need any of these** to use the NetScout app (the skull icon) — and the installers from
+Step 1 fetch Python and bleak for you. These links are for doing it by hand.
 
 - **Python** (free) — <https://www.python.org/downloads/>
-  - Windows: <https://www.python.org/downloads/windows/> — on the first installer screen,
+    - Windows: <https://www.python.org/downloads/windows/> — on the first installer screen,
     tick **"Add python.exe to PATH"**.
-  - Mac: <https://www.python.org/downloads/macos/>
-  - Linux: usually already installed; otherwise use your system's package manager.
+    - Mac: <https://www.python.org/downloads/macos/>
+    - Linux: usually already installed; otherwise use your system's package manager.
 - **bleak** (free, adds Bluetooth scanning) — <https://pypi.org/project/bleak/>
-  - Install it by opening a terminal / Command Prompt and typing: `pip install bleak`
-  - Its own documentation: <https://bleak.readthedocs.io/>
+    - Install it by opening a terminal / Command Prompt and typing: `pip install bleak`
+    - Its own documentation: <https://bleak.readthedocs.io/>
 
 ---
 

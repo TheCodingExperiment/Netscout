@@ -34,14 +34,25 @@ FILES YOU NEED (put them all in one folder):
   netscout.ico            - app icon, Windows
   netscout.icns           - app icon, macOS
   netscout.png            - app icon, Linux
+  fonts/                  - NEW IN 3.0: Inter + JetBrains Mono and their licences (OFL).
+                            Keep this folder next to netscout_gui.py - netscout.spec
+                            packs it into the app, the .deb and the installers copy it.
+                            If it's missing NetScout still runs, with the system fonts.
   build_windows.bat      \
   build_macos.sh          |-  use whichever script matches your system
   build_linux.sh         /
   netscout.iss            - Windows one-click-installer recipe (Inno Setup)
   build_deb.sh            - makes a Linux .deb installer (Debian/Ubuntu/Mint)
   installer/              - the logo artwork for the installers (keep this folder
-                            next to the scripts: wizard images, DMG background, icons)
+                            next to the scripts: wizard images at 100% + 200%,
+                            DMG background, icons) + Install-PythonAndBleak.ps1
+  install-netscout-linux.sh       - Linux installer (Python + bleak + NetScout)
+  install-netscout-macos.command  - macOS installer (Python + bleak + NetScout.app)
   LICENSE                 - shown in the Windows installer and shipped with each install
+  netscout_intel/         - 4.0 network intelligence (see "4.0 NETWORK INTELLIGENCE
+                            PACKAGE" below) - keep the whole folder next to netscout_gui.py
+  netscout_reaper/        - NEW IN 4.1: the Reaper's animation engine - keep the whole
+                            folder next to netscout_gui.py (see "4.1" below)
 
 STEPS:
 
@@ -108,7 +119,7 @@ OPTIONAL - the plain program from the step above still works on its own.
       - One file works on EVERY CPU (amd64, arm64, Raspberry Pi...). Needs only
         dpkg-deb, already on every Debian-based system - so you can even build it
         on one machine and hand it to all the others.
-      - A ready-made netscout_1.5.0_all.deb is included so you can try it now.
+      - A ready-made netscout_1.6.0_all.deb is included so you can try it now.
 
     STANDALONE - bundles its own Python (no python3-tk needed on the target):
       - Run  bash build_linux.sh  first (needs PyInstaller), then  bash build_deb.sh
@@ -118,6 +129,69 @@ OPTIONAL - the plain program from the step above still works on its own.
     Either way: double-click to install (opens in the Software Center), adds
     NetScout to the applications menu with your icon and a `netscout` command,
     and uninstalls cleanly with `sudo apt remove netscout`.
+
+THE SECURITY EDITION INSTALLERS (Python + Bluetooth, every OS)
+Each installer can install Python where it's missing, UPDATE it when a newer
+release is out, and install/update bleak (Bluetooth) - without breaking
+anything that already uses the old Python.
+
+  Windows  ->  NetScout-Setup.exe (built by build_windows.bat + Inno Setup)
+    - Wizard artwork: the NetScout reaper, at 100% and 200% DPI.
+    - Ticked option "Install or update Python and Bluetooth support (bleak)"
+      runs installer\Install-PythonAndBleak.ps1, which:
+        * reads the newest stable Python 3 from python.org;
+        * none installed -> installs it for this user (no admin);
+          same line, older (3.13.0 -> 3.13.1) -> updates in place;
+          older line (3.11 vs 3.13) -> adds the new one NEXT TO it;
+          newest already -> leaves it;
+        * runs the downloaded installer ONLY if its Authenticode signature
+          is valid and from the Python Software Foundation;
+        * installs/updates pip + bleak (--only-binary, never compiles).
+      Log: %LOCALAPPDATA%\NetScout\python-setup.log.  A silent install
+      (NetScout-Setup.exe /VERYSILENT) runs it hidden. Start Menu also gets
+      "Update Python and Bluetooth (bleak)" to run it again later.
+    - NetScout.exe itself does NOT need Python; the option is for running
+      from source, the command line, and Bluetooth.
+
+  Linux  ->  sudo ./install-netscout-linux.sh      (no build step needed)
+    - apt / dnf / yum / zypper / pacman. Installs python3 + Tk if missing and
+      upgrades them to the newest version THE DISTRIBUTION ships (Linux's
+      Python belongs to the OS - swapping it for a python.org build breaks
+      system tools). bleak: distro package, else pip --user (only ~/.local).
+    - Installs the .deb on Debian/Ubuntu/Mint; if that can't resolve its
+      dependencies (e.g. offline) or on other distros: /opt/netscout + menu
+      entry + `netscout` command.  --remove uninstalls (settings are kept).
+
+  macOS  ->  double-click install-netscout-macos.command   (no build needed)
+    - Same rules as Windows with the python.org macOS package; it must be
+      signed "Developer ID Installer: Python Software Foundation" AND pass
+      `spctl` (notarization), else it is deleted unused. Runs Python's
+      "Install Certificates" step, installs/updates bleak, and creates
+      ~/Applications/NetScout.app (reaper icon, Bluetooth + local-network
+      permission texts).  --remove uninstalls.
+    - build_macos.sh still makes a standalone NetScout.dmg if you prefer.
+
+  Offline, every installer keeps what is already installed and says so.
+
+TESTS BEFORE YOU HAND IT OUT
+  python run_pytest.py            190 tests (unit, integration, security, migration, credentials, platform,
+                                  and every original check script as regression) - about 2 minutes
+  python run_pytest.py -m "not slow"   the fast part in about a second
+  Needs:  pip install pytest   and a Python with Tk (python.org builds have it).
+  The built app itself: NetScout.exe --selftest (build_windows.bat does this for you).
+
+THE FOLDERS YOU HAND OUT (NetScout Builds)
+  NetScout Windows Build / Company version | GitHub version | docs
+  NetScout Linux Build   / Company version | GitHub version | docs
+  NetScout macOS Build   / Company version | GitHub version | docs
+  Company and GitHub contain the same program + installer; their README
+  explains remote power for that setting, and both contain
+  NetScout-RemotePower-Setup with:
+    Setup-NetScout-RemotePower.bat / .ps1  - for Windows machines
+    netscout-remotepower-setup.sh          - for Linux machines and Macs
+      (password-less account only the NetScout PC's key can use, key
+       "restrict"ed, may run only `shutdown` as root; daily/idle auto-off;
+       --enable --key "..." for silent roll-outs; option 7 undoes it all)
 
 WHY IT USED TO NEED PYTHON ON SOME PCS - AND WHAT WAS FIXED
 The report was: the .exe works on some Windows PCs, but others ask for
@@ -154,7 +228,9 @@ causes, and what the new build does about each:
 THE AUTOMATIC CHECK
 After building, every build script starts the finished program with Python
 HIDDEN from it (Python removed from PATH, every Python/Tcl setting cleared)
-and asks it to open and close a hidden window (NetScout.exe --selftest). If
+and asks it to open and close a hidden window (NetScout.exe --selftest). Since
+v1.6.0 it also opens a small database, to prove SQLite (which the asset
+inventory and dashboard use) was packaged too. If
 the program secretly leaned on the installed Python, it fails right there,
 on the build machine, with a clear error - instead of later on someone
 else's laptop. A build that says "DONE - and verified to run without Python"
@@ -196,6 +272,19 @@ TROUBLESHOOTING
       Check your antivirus quarantine, restart, and build again. To see the
       exact reason: set console=True in netscout.spec, build, and run
       dist\NetScout.exe from a Command Prompt.
+  "...can't open its asset-inventory database - SQLite was not packaged"
+      The self-test (exit code 4) found the build is missing SQLite. Build with
+      a python.org Python (Windows/macOS) or your distro's python3 (Linux) -
+      their sqlite3 is included - and run the build script again.
+  "...data-safety / money self-check failed"
+      The self-test (exit code 5) found a standard module missing from the build
+      (it saves, backs up and re-reads a file and formats an amount inside the
+      built app). Same fix: build with a python.org / Homebrew / distro Python.
+  "...the netscout_intel or netscout_reaper folder was not packed into it"
+      The self-test (exit code 6, new in 4.1) found that the built app started
+      without one of the two packages - it would run, but with network
+      intelligence or the Reaper's animation switched off. Put BOTH folders next
+      to netscout_gui.py and build again.
   On a target PC: "Failed to load Python DLL"
       Use NetScout-Folder.zip on that PC. If even that fails, install the
       Microsoft Visual C++ Redistributable (link above) on it.
@@ -206,5 +295,65 @@ TROUBLESHOOTING
       Run anyway.
 
 CHANGING THE CODE LATER:
-Replace netscout.py / netscout_gui.py and run the matching build script
-again - netscout.spec stays unchanged.
+Replace netscout.py / netscout_gui.py (and the netscout_intel and netscout_reaper
+folders) and run the matching build script again - netscout.spec stays unchanged.
+
+5.0 - DETECTION ENGINES AND PINNED BUILD TOOLS:
+  - netscout_intel/ gains svcdb.py, svcprobe.py, osprobe.py, topology.py and
+    platforms.py (standard library only). netscout.spec lists them as hidden
+    imports; the build scripts, the .deb and the installers copy the whole
+    folder as before.
+  - The build scripts now install PyInstaller ">=6,<7" and bleak "<4", so a
+    future major release of either cannot silently change a build. Bleak 1.0
+    removed old APIs; the ones NetScout uses are unchanged up to 3.x.
+  - python3 netscout.py platform (or View > What works on this computer...)
+    shows which features this computer supports before you build there.
+  - .github/workflows/netscout-ci.yml runs the tests on Windows, macOS and
+    Linux once the code is on GitHub.
+
+4.1 - THE REAPER'S ANIMATION ENGINE AND THE BACKGROUND SERVICE:
+  - netscout_reaper/ (motion, behaviours, choreography, particles, director) is
+    pure Python standard library, like netscout_intel/. The build scripts stop
+    if it is missing; netscout.spec lists every module; the .deb, the Linux and
+    the macOS installers copy it; --selftest exits 6 if the built app lacks it.
+  - The background monitoring service is the SAME program: "NetScout service run"
+    (built app) or "python3 netscout.py service run" (from source). Nothing extra
+    to build. In the app: PERFORMANCE > SERVICE (start now, stop, start at login,
+    settings). From a terminal: NetScout service status | start | stop |
+    install | uninstall (install / uninstall print the plan and need --yes).
+  - Start at login is per user and needs no administrator rights: a systemd
+    user unit (Linux), a LaunchAgent (macOS), a Task Scheduler task (Windows).
+
+4.0 NETWORK INTELLIGENCE PACKAGE (netscout_intel):
+NetScout 4.0 adds a folder called netscout_intel next to netscout_gui.py. It
+holds the subnets, device identity, switches, performance, anomalies,
+vulnerability, playbook, report and backup code (Python standard library only).
+  - Keep the WHOLE folder next to netscout_gui.py when you build or run from
+    source. build_windows.bat / build_linux.sh / build_macos.sh stop with a
+    clear message if it is missing.
+  - netscout.spec lists every module of it as a hidden import, so PyInstaller
+    always packs the complete package into NetScout.exe / NetScout.app /
+    the Linux build - never half of it.
+  - The .deb (build_deb_source.sh) installs it to /opt/netscout/netscout_intel;
+    install-netscout-linux.sh does the same without the .deb, and
+    install-netscout-macos.command copies it into NetScout.app.
+  - Its data lives in ONE file per user: ~/.netscout_intel.db (owner-only).
+    The schema only ever changes through numbered migrations, each of which
+    copies the database to ~/.netscout_intel.db.pre-v<N>.bak first. Verified
+    backups go to ~/.netscout_backups (DATA & BACKUPS in the app).
+  - Quick check after a build: open the app, SUBNETS & SCOPE > Run. If the
+    folder was missing the workspace says so instead of failing.
+
+3.0 ARTWORK (only needed if you change the look - the finished files are
+already in this folder and inside netscout_gui.py):
+  build_line_icons.py   - the 31 line icons (sidebar, tabs, header), SVG ->
+                          anti-aliased PNG, embedded into netscout_gui.py
+  build_reaper_states.py - the Reaper's extra eye frames (cold ERROR, flaring
+                          THREAT), made from its own rendered eyes
+  make_icons_v3.py      - the 3.0 icon set: netscout.ico (10 sizes),
+                          netscout.icns, netscout.png, icons/*.png, the window
+                          icons, the top-bar logo, the compact head, the splash
+  build_gui.py          - assembles netscout_gui.py from gui_template.py and the
+                          artwork above
+  These need Python with Pillow + Playwright (Chromium) - the APP itself does
+  not: it stays standard-library only.

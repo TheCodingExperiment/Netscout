@@ -35,7 +35,9 @@ a = Analysis(
     binaries=[],
     # the .ico also ships INSIDE the app on Windows: the running window loads it for a native,
     # multi-size taskbar / title-bar icon (see _set_app_icon in netscout_gui.py)
-    datas=[('netscout.ico', '.')] if sys.platform == 'win32' else [],
+    # 3.0: the bundled Inter / JetBrains Mono fonts (+ their OFL licences) go inside the app on every OS;
+    # netscout_gui.py registers them privately for its own process at start-up (register_fonts).
+    datas=([('netscout.ico', '.')] if sys.platform == 'win32' else []) + [('fonts', 'fonts')],
     # netscout_gui.py only imports bleak lazily, inside try/except, when Bluetooth is
     # actually used - PyInstaller's static scan still finds that import statement and
     # would normally bundle bleak correctly on its own. Listed here explicitly too, as
@@ -52,7 +54,16 @@ a = Analysis(
     # that happen to have Python installed (it borrows THEIR Tcl/Tk), which is exactly the
     # "it still needs Python on some PCs" problem. build_windows.bat verifies the result afterwards.
     hiddenimports=['bleak', 'PIL.Image', 'tkinter', 'tkinter.ttk', 'tkinter.font', 'tkinter.filedialog',
-                   'tkinter.messagebox', 'tkinter.simpledialog', '_tkinter'],
+                   'tkinter.messagebox', 'tkinter.simpledialog', '_tkinter',
+                   'sqlite3', '_sqlite3',   # v1.6.0 asset inventory (native lib + wrapper)
+                   # 4.0: the intelligence package next to netscout_gui.py (imported inside try/except, so
+                   # listed explicitly - every module, so a partial bundle can never happen)
+                   'netscout_intel'] + ['netscout_intel.' + m for m in (
+                       'store', 'schema', 'scope', 'assets', 'fingerprint', 'infra', 'observatory', 'baselines',
+                       'vulns', 'playbooks', 'pdfwriter', 'reports', 'datacare', 'dhcpwatch', 'drift', 'service', 'svcdb', 'svcprobe', 'osprobe', 'topology', 'platforms')]
+                  # 4.1: the Reaper's animation engine (pure Python, imported inside try/except too)
+                  + ['netscout_reaper'] + ['netscout_reaper.' + m for m in (
+                       'motion', 'behaviours', 'choreography', 'particles', 'director')],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

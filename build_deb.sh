@@ -11,7 +11,7 @@ set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
-VERSION="${NETSCOUT_VERSION:-1.5.0}"
+VERSION="${NETSCOUT_VERSION:-5.0.0}"
 
 # --- find the program that build_linux.sh produced -------------------------------------------------
 # PyInstaller makes either a single file (dist/NetScout) or, in onedir mode, a folder

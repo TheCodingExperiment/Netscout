@@ -7,16 +7,16 @@ language what changed, learns what "normal" looks like, and reaches you even whe
 ## New — the 24/7 Guardian
 - **A "what changed" feed.** Every pass is compared to the one before it and turned into a readable,
   severity-tagged feed instead of a bare device list:
-  - **new device joined** / **device left**
-  - **a new open port** (risky ports — RDP, Telnet, SMB… — are flagged louder)
-  - **risk rose** on a device (e.g. `LOW → HIGH`)
-  - **vendor changed on the same hardware address** (a classic spoofing tell)
+    - **new device joined** / **device left**
+    - **a new open port** (risky ports — RDP, Telnet, SMB… — are flagged louder)
+    - **risk rose** on a device (e.g. `LOW → HIGH`)
+    - **vendor changed on the same hardware address** (a classic spoofing tell)
   Each line is colour-coded **ALERT / WARN / INFO**.
 - **Alerts that leave the app.** At a severity you choose, changes are pushed to:
-  - **desktop** notifications,
-  - a **Slack / Teams / Discord webhook** (just paste the incoming-webhook URL into the new **ALERT
+    - **desktop** notifications,
+    - a **Slack / Teams / Discord webhook** (just paste the incoming-webhook URL into the new **ALERT
     WEBHOOK** box), and
-  - **e-mail** (SMTP; details live in `~/.netscout_guardian.json`).
+    - **e-mail** (SMTP; details live in `~/.netscout_guardian.json`).
   So you find out the moment something changes, even with NetScout closed.
 - **A golden baseline.** Approve the current network as known-good (**Export ▾ ▸ _Approve current
   devices as Guardian baseline_**) and Guardian flags anything that **drifts** from it — a device that

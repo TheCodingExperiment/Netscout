@@ -31,6 +31,7 @@ import argparse
 import concurrent.futures as cf
 import csv
 import datetime
+import decimal
 import getpass
 import glob
 import html
@@ -42,10 +43,12 @@ import json
 import math
 import os
 import platform
+import plistlib
 import random
 import re
 import shutil
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -57,8 +60,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from typing import Any, Dict, List, Optional
 import base64
+import collections
+import errno
 import hashlib
+import hmac
+import selectors
 
 OS = platform.system()  # "Windows", "Linux", "Darwin"
 
@@ -84,6 +92,8 @@ AUDIT_FILE = os.path.join(os.path.expanduser("~"), ".netscout_audit.log")
 AUDIT_MAX_BYTES = 2_000_000       # rotate (keep the recent half) once the log grows past this
 # Saved multi-subnet scan profiles (name -> {networks, ports, type}).
 PROFILES_FILE = os.path.join(os.path.expanduser("~"), ".netscout_profiles.json")
+# Asset inventory: every device ever seen + its history, in one SQLite file (stdlib sqlite3).
+INVENTORY_DB = os.path.join(os.path.expanduser("~"), ".netscout_inventory.db")
 _DEV_RISK_RANK = {"": 0, "NONE": 0, "OK": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
 
@@ -148,7 +158,7 @@ def info_linux(ip):
                  + glob.glob("/var/lib/NetworkManager/*.lease"))
         for f in files:
             try:
-                txt = open(f, errors="ignore").read()
+                txt = open(f, encoding="utf-8", errors="ignore").read()
             except OSError:
                 continue
             m = (re.search(rf"SERVER_ADDRESS=({IPV4})", txt)
@@ -158,7 +168,8 @@ def info_linux(ip):
                 break
     if "dns" not in d:
         try:
-            d["dns"] = ", ".join(re.findall(rf"^nameserver\s+({IPV4})", open("/etc/resolv.conf").read(), re.M))
+            d["dns"] = ", ".join(re.findall(rf"^nameserver\s+({IPV4})", open("/etc/resolv.conf", encoding="utf-8",
+                                                                             errors="replace").read(), re.M))
         except OSError:
             pass
     return d
@@ -327,8 +338,10 @@ def _ifaces_windows():
         ipv4, ipv6, link6 = [], [], []
         for line in lines:
             s = line.strip()
+            # German Windows prints "Verbindungslokale IPv6-Adresse" (5.0 fix: only "link-lokale" was
+            # matched, so a German PC's link-local IPv6 address was missing from INTERFACES)
             m = (re.match(r"(?i)^link-local ipv6[- ]address\s*[.\s]*:\s*(" + IPV6 + ")", s) or
-                 re.match(r"(?i)^link-lokale ipv6-adresse\s*[.\s]*:\s*(" + IPV6 + ")", s))
+                 re.match(r"(?i)^(?:link-lokale|verbindungslokale) ipv6-adresse\s*[.\s]*:\s*(" + IPV6 + ")", s))
             if m:
                 link6.append(m.group(1))
                 continue
@@ -418,7 +431,26 @@ def info_lines(d):
 
 # ---------------------------------------------------------------------- ping
 def ping_rtt(ip, wait_ms=700):
-    """One ping packet. Returns (alive, ttl, rtt_ms). TTL hints at the OS (64 Unix-like, 128 Windows, 255 gear).
+    """One ping packet: (alive, ttl, rtt_ms). Sent natively where the OS allows it - see icmp_method(): the
+    Windows ICMP API, or an ICMP socket - with microsecond timing and the TTL read from the reply itself;
+    the ping command otherwise (_ping_cmd). Every caller (live monitor, power control, the gateway checks)
+    gets the fast path without changing."""
+    wait_ms = max(100, int(wait_ms))
+    m = icmp_method()
+    if m != "cmd":
+        try:
+            r = _win_echo(ip, wait_ms / 1000.0) if m == "win" else _sock_echo(ip, wait_ms / 1000.0, kind=m)
+            if r.get("ok") and r.get("from", ip) == ip:
+                return True, r.get("ttl"), r.get("rtt_ms")
+            if r.get("status") in ("timeout", "host unreachable", "ttl expired", "network unreachable", "blocked"):
+                return False, None, None
+        except Exception:
+            pass                                   # the native path failed here: the command below
+    return _ping_cmd(ip, wait_ms)
+
+
+def _ping_cmd(ip, wait_ms=700):
+    """One ping packet via the OS ping command. Returns (alive, ttl, rtt_ms). TTL hints at the OS (64 Unix-like, 128 Windows, 255 gear).
     `wait_ms` is how long to wait for the reply. A live host answers in milliseconds, so the sweep uses a
     short first pass and only re-checks the silent addresses with the full wait - fast everywhere, and no
     slow host is dropped (the retry still gives it the full time)."""
@@ -437,7 +469,9 @@ def ping_rtt(ip, wait_ms=700):
     m = re.search(r"ttl[=:\s]*(\d+)", out, re.I)
     # Windows exits 0 even for "destination unreachable" - a real reply always contains a TTL
     alive = p.returncode == 0 and (m is not None or OS != "Windows")
-    t = re.search(r"(?:time|zeit)\s*([=<])\s*([\d.,]+)\s*ms", out, re.I)
+    # time / Zeit / temps / durata / tiempo / tempo: English, German, French, Italian, Spanish, Portuguese
+    # Windows (Switzerland alone ships three of them) - 5.0: only English and German were read before
+    t = re.search(r"(?:time|zeit|temps|durata|tiempo|tempo)\s*([=<])\s*([\d.,]+)\s*ms", out, re.I)
     ms = None
     if alive and t:
         ms = float(t.group(2).replace(",", "."))
@@ -457,6 +491,31 @@ def is_alive(ip):
 
 
 def ping_host(host, count=4):
+    """The command-line ping. Native and precise where the OS allows ICMP (identical output on every OS
+    and in every language, timing to the microsecond, full statistics); the system ping otherwise."""
+    if icmp_method() != "cmd":
+        try:
+            ip = resolve_ipv4(host)
+        except OSError as e:
+            print(f"Cannot resolve {host}: {e}")
+            return
+        print(f"PING {host} ({ip}) - native ICMP, " + (f"{count} echo(es)" if count else "until Ctrl+C"))
+        rtts, sent = [], [0]
+        stop = threading.Event()
+
+        def show(seq, r):
+            sent[0] += 1
+            if r.get("ok"):
+                rtts.append(r.get("rtt_ms"))
+            print(ping_reply_line(seq, r, ip))
+        try:
+            ping_series(ip, count=count, cancel=stop, on_reply=show)
+        except KeyboardInterrupt:
+            stop.set()
+        print("")
+        for line in ping_summary_lines(ping_stats(rtts, sent[0])):
+            print(line)
+        return
     flag = "-n" if OS == "Windows" else "-c"
     try:
         subprocess.call(["ping", flag, str(count), host])
@@ -500,10 +559,7 @@ def load_oui(download=True, log=print):
             # truncate a cache file that was already good (os.replace is an all-or-nothing rename).
             # The name includes pid + thread id so two concurrent refreshes (two tabs/processes both
             # deciding the cache is stale at once) never both write the same temp file.
-            tmp = f"{OUI_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, OUI_FILE)
+            durable_write_bytes(OUI_FILE, data, private=False)
             had_file = True
         except Exception:
             if had_file:
@@ -523,7 +579,7 @@ def load_oui(download=True, log=print):
         return _OUI_CACHE["table"]
     table = dict(OUI_BUILTIN)     # the IEEE file overlays (and so corrects/extends) the built-in fallback
     try:
-        for line in open(OUI_FILE, errors="ignore"):
+        for line in open(OUI_FILE, encoding="utf-8", errors="replace"):   # UTF-8 (cp1252 on Windows garbled names)
             if "(hex)" in line:
                 left, _, right = line.partition("(hex)")
                 table[left.strip().replace("-", "").upper()] = right.strip()
@@ -559,6 +615,15 @@ def vendor_of(mac, oui):
 
 
 def arp_table():
+    """{ip: mac} of the OS neighbour (ARP) cache: read through the OS API where there is one (Windows
+    GetIpNetTable, Linux /proc/net/arp - no process, no localized text), else from `arp -a` / `ip neigh`."""
+    if not _overridden("run"):
+        try:
+            native = _native_neighbours()
+        except Exception:
+            native = None
+        if native is not None:
+            return native
     entries = {}
     outs = [run(["arp", "-a"])]
     if OS == "Linux":
@@ -639,8 +704,9 @@ def drop_arp_ghosts(candidates, since, log=print, cancel=None, settle=8.5, state
     return gone
 
 
-PORTS = [21, 22, 23, 53, 80, 135, 139, 443, 445, 515, 548, 554, 631, 1400, 3389, 5000, 5900, 7000,
-         8000, 8008, 8009, 8080, 8443, 8554, 9100, 37777, 62078]
+PORTS = [21, 22, 23, 53, 80, 135, 139, 443, 445, 515, 548, 554, 631, 1400, 1883, 3389, 5000, 5001, 5900, 5985,
+         5986, 7000, 8000, 8001, 8006, 8008, 8009, 8060, 8080, 8123, 8443, 8554, 9100, 9999, 32400, 34567, 37777,
+         62078]      # v1.6.0: + WinRM (5985/5986, for POWER CONTROL), and the ports the device APIs answer on
 
 
 def probe(ip, port, timeout=0.4):
@@ -1085,8 +1151,14 @@ def onvif_profiles(xml):
     for m in re.finditer(r"<(?:[\w.-]+:)?Profiles\b([^>]*)>(.*?)</(?:[\w.-]+:)?Profiles>", xml or "", re.S):
         tok = re.search(r'\btoken="([^"]+)"', m.group(1))
         if tok:
-            out.append({"token": tok.group(1), "name": _onvif_tag(m.group(2), "Name"),
-                        "ptz": "PTZConfiguration" in m.group(2)})
+            body = m.group(2)
+            ve = re.search(r"<(?:[\w.-]+:)?VideoEncoderConfiguration\b[^>]*>(.*?)</(?:[\w.-]+:)?VideoEncoderConfiguration>",
+                           body, re.S)
+            ve = ve.group(1) if ve else ""
+            num = (lambda t: int(_onvif_tag(ve, t)) if _onvif_tag(ve, t).isdigit() else 0)
+            out.append({"token": tok.group(1), "name": _onvif_tag(body, "Name"), "ptz": "PTZConfiguration" in body,
+                        "encoding": _onvif_tag(ve, "Encoding"), "width": num("Width"), "height": num("Height"),
+                        "fps": num("FrameRateLimit")})
     return out
 
 
@@ -1188,6 +1260,169 @@ def camera_stop(cam, timeout=5):
     return (not err), err
 
 
+def _onvif_dt(xml, block):
+    """A UTC datetime from an ONVIF <UTCDateTime>/<LocalDateTime> block, or None."""
+    m = re.search(rf"<(?:[\w.-]+:)?{block}\b[^>]*>(.*?)</(?:[\w.-]+:)?{block}>", xml or "", re.S)
+    if not m:
+        return None
+    b = m.group(1)
+    try:
+        return datetime.datetime(int(_onvif_tag(b, "Year")), int(_onvif_tag(b, "Month")), int(_onvif_tag(b, "Day")),
+                                 int(_onvif_tag(b, "Hour")), int(_onvif_tag(b, "Minute")), int(_onvif_tag(b, "Second")),
+                                 tzinfo=datetime.timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def camera_info(cam, timeout=6):
+    """What the camera reports about itself once you're logged in: maker, model, firmware, serial, its clock
+    (and how far it is off), and each video profile's codec / resolution / frame rate."""
+    out = {}
+    x, err = onvif_post(cam["device_url"], f'<tds:GetDeviceInformation xmlns:tds="{ONVIF_DEVICE_NS}"/>',
+                        cam.get("user"), cam.get("password"), timeout)
+    if not err:
+        for key, tag in (("maker", "Manufacturer"), ("model", "Model"), ("firmware", "FirmwareVersion"),
+                         ("serial", "SerialNumber"), ("hardware", "HardwareId")):
+            v = _onvif_tag(x, tag)
+            if v:
+                out[key] = html.unescape(v)[:80]
+    x, err = onvif_post(cam["device_url"], f'<tds:GetSystemDateAndTime xmlns:tds="{ONVIF_DEVICE_NS}"/>',
+                        cam.get("user"), cam.get("password"), timeout)
+    if not err:
+        cam_utc = _onvif_dt(x, "UTCDateTime")
+        if cam_utc:
+            out["clock_utc"] = cam_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+            out["clock_off_s"] = int(round((cam_utc - datetime.datetime.now(datetime.timezone.utc)).total_seconds()))
+        out["clock_ntp"] = _onvif_tag(x, "DateTimeType").upper() == "NTP"
+    out["profiles"] = [p for p in (cam.get("profiles") or []) if p.get("width")]
+    return out
+
+
+def camera_info_lines(info):
+    """camera_info() as short readable lines for the log."""
+    info = info or {}
+    out = []
+    what = " ".join(x for x in (info.get("maker"), info.get("model")) if x)
+    if what or info.get("firmware"):
+        out.append(f"Camera: {what or 'model not reported'}" + (f", firmware {info['firmware']}" if info.get("firmware") else "")
+                   + (f", serial {info['serial']}" if info.get("serial") else ""))
+    if info.get("clock_utc"):
+        off = int(info.get("clock_off_s") or 0)
+        out.append(f"Clock: {info['clock_utc']} - " + ("correct" if abs(off) <= 5 else
+                   f"{fmt_wait(abs(off))} {'ahead' if off > 0 else 'behind'}") + (" (NTP time sync on)" if info.get("clock_ntp") else ""))
+    for p in info.get("profiles") or []:
+        out.append(f"Video: {p.get('name') or p.get('token')} - {p.get('encoding') or 'video'} {p['width']}x{p['height']}"
+                   + (f" at {p['fps']} fps" if p.get("fps") else ""))
+    return out
+
+
+def camera_presets(cam, timeout=6):
+    """The camera's saved PTZ positions: [{"token", "name"}], in the camera's own order."""
+    if not cam.get("ptz"):
+        return []
+    x, err = onvif_post(cam["ptz_url"], f'<tptz:GetPresets xmlns:tptz="{ONVIF_PTZ_NS}"><tptz:ProfileToken>'
+                        f'{_xml_escape(cam["token"])}</tptz:ProfileToken></tptz:GetPresets>',
+                        cam.get("user"), cam.get("password"), timeout)
+    if err:
+        return []
+    out = []
+    # <Preset token="1"><Name>Gate</Name>...</Preset>, and the nameless self-closing <Preset token="7"/>
+    for m in re.finditer(r"<(?:[\w.-]+:)?Preset\b([^>]*?)(?:/>|>(.*?)</(?:[\w.-]+:)?Preset>)", x or "", re.S):
+        tok = re.search(r'\btoken="([^"]+)"', m.group(1))
+        if tok:
+            out.append({"token": tok.group(1), "name": html.unescape(_onvif_tag(m.group(2) or "", "Name"))[:40]})
+    return out
+
+
+def camera_goto_preset(cam, token, timeout=6):
+    if not cam.get("ptz"):
+        return False, "This camera has no pan / tilt / zoom - it's a fixed camera."
+    _, err = onvif_post(cam["ptz_url"], f'<tptz:GotoPreset xmlns:tptz="{ONVIF_PTZ_NS}"><tptz:ProfileToken>'
+                        f'{_xml_escape(cam["token"])}</tptz:ProfileToken><tptz:PresetToken>{_xml_escape(token)}'
+                        '</tptz:PresetToken></tptz:GotoPreset>', cam.get("user"), cam.get("password"), timeout)
+    return (not err), err
+
+
+def camera_set_preset(cam, name, token=None, timeout=6):
+    """Save where the camera points now as a preset (overwriting `token` if given). Returns (token, error)."""
+    if not cam.get("ptz"):
+        return "", "This camera has no pan / tilt / zoom - it's a fixed camera."
+    tok = f"<tptz:PresetToken>{_xml_escape(token)}</tptz:PresetToken>" if token else ""
+    x, err = onvif_post(cam["ptz_url"], f'<tptz:SetPreset xmlns:tptz="{ONVIF_PTZ_NS}"><tptz:ProfileToken>'
+                        f'{_xml_escape(cam["token"])}</tptz:ProfileToken><tptz:PresetName>{_xml_escape(name)}'
+                        f'</tptz:PresetName>{tok}</tptz:SetPreset>', cam.get("user"), cam.get("password"), timeout)
+    return (_onvif_tag(x, "PresetToken") or token or ""), err
+
+
+def rtsp_needs_password(uri, timeout=3):
+    """True / False / None: does this RTSP stream refuse to describe itself without a login? Asked only for
+    the camera you just logged in to (its own stream URL). The answer comes from the status line alone -
+    no video is requested."""
+    m = re.match(r"(?i)rtsp://(?:[^@/]*@)?([^/:]+)(?::(\d+))?(/.*)?$", uri or "")
+    if not m:
+        return None
+    host, port, path = m.group(1), int(m.group(2) or 554), m.group(3) or "/"
+    clean = f"rtsp://{host}:{port}{path}"
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(f"DESCRIBE {clean} RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n"
+                      "User-Agent: NetScout\r\n\r\n".encode())
+            line = s.recv(256).decode("latin-1", "replace").split("\r\n", 1)[0]
+    except OSError:
+        return None
+    m2 = re.match(r"RTSP/1\.\d\s+(\d{3})", line)
+    if not m2:
+        return None
+    code = int(m2.group(1))
+    return True if code in (401, 403) else False if code == 200 else None
+
+
+def camera_security(cam, info=None):
+    """Plain-language findings for the camera you're logged in to: [(severity, text)], worst first."""
+    info = info or {}
+    out = []
+    if cam.get("stream_uri"):
+        need = rtsp_needs_password(cam["stream_uri"])
+        if need is False:
+            out.append(("HIGH", "Its video stream plays WITHOUT a password - anyone on your network can watch it. "
+                                "Turn on RTSP authentication in the camera's settings."))
+        elif need is True:
+            out.append(("OK", "Its video stream asks for a password."))
+    off = info.get("clock_off_s")
+    if isinstance(off, int) and abs(off) > 300:
+        out.append(("MEDIUM", f"Its clock is off by {fmt_wait(abs(off))} - recordings and alarms carry the wrong time. "
+                              "Turn on NTP (time sync) in the camera."))
+    elif isinstance(off, int):
+        out.append(("OK", "Its clock is right" + (" (synchronised over NTP)." if info.get("clock_ntp") else ".")))
+    ip = re.sub(r"^https?://", "", str(cam.get("ip") or "")).split("/")[0].split(":")[0]
+    try:
+        res = tcp_probe_many([(ip, 443), (ip, 80)], timeout=1.0)
+    except Exception:
+        res = {}
+    if res.get((ip, 80), ("",))[0] == "open" and res.get((ip, 443), ("",))[0] != "open":
+        out.append(("LOW", "Its web page is plain HTTP only - the admin password crosses the network readable. "
+                           "Enable HTTPS on the camera if it offers it."))
+    x, err = onvif_post(cam["device_url"], f'<tds:GetDeviceInformation xmlns:tds="{ONVIF_DEVICE_NS}"/>', None, None, 4)
+    if not err and _onvif_tag(x, "Model"):
+        out.append(("LOW", "It tells anyone its model and firmware without a login (ONVIF) - harmless alone, but it "
+                           "helps someone looking for a vulnerable model."))
+    if str(cam.get("user", "")).lower() in ("admin", "administrator", "root"):
+        out.append(("INFO", "You're logged in with the main admin account - a separate viewer / operator user for "
+                            "everyday use keeps the admin password out of apps."))
+    rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "INFO": 3, "OK": 4}
+    return sorted(out, key=lambda f: rank.get(f[0], 5))
+
+
+def save_camera_picture(jpg, ip, folder=None):
+    """Keep the current frame as a JPEG in Pictures/NetScout (or `folder`). Returns the file path."""
+    if not jpg:
+        raise ValueError("no picture yet")
+    folder = folder or os.path.join(os.path.expanduser("~"), "Pictures", "NetScout")
+    name = f"camera_{re.sub(r'[^0-9A-Za-z]+', '-', str(ip)).strip('-')}_{datetime.datetime.now():%Y%m%d-%H%M%S}.jpg"
+    return durable_write_bytes(os.path.join(folder, name), jpg, private=False)
+
+
 def ensure_pillow(log=print):
     """Pillow decodes the camera's JPEG frames for display (Tk itself can't). Installed on first use, the
     same way bleak is for Bluetooth. Pan/tilt/zoom works without it - only the picture needs it."""
@@ -1224,10 +1459,13 @@ def upnp_details(ip, location):
         return {}
     out = {}
     for key, tag in (("name", "friendlyName"), ("brand", "manufacturer"), ("model", "modelName"),
-                     ("desc", "modelDescription")):
+                     ("desc", "modelDescription"), ("model_no", "modelNumber"), ("type", "deviceType")):
         m = re.search(rf"<{tag}>(.*?)</{tag}>", xml, re.S)
         if m:
             out[key] = re.sub(r"\s+", " ", m.group(1)).strip()[:60]
+    if out.get("type"):          # "urn:schemas-upnp-org:device:MediaRenderer:1" -> "MediaRenderer"
+        parts = out["type"].split(":")
+        out["type"] = parts[-2] if len(parts) >= 2 and parts[-1].isdigit() else parts[-1]
     return out
 
 
@@ -1256,6 +1494,23 @@ def http_banner(ip, port):
             c.close()
 
 
+def identify_extras(ip, ports, ttl=None, cancel=None):
+    """5.0 per device: the services on up to 12 open TCP ports plus credential-free SNMPv3 engine discovery
+    (netscout_intel.svcprobe), and one TCP stack observation for OS detection (osprobe). {} without the
+    netscout_intel folder."""
+    try:
+        from netscout_intel import osprobe as op
+        from netscout_intel import svcprobe as sp
+    except ImportError:
+        return {}
+    quick = sp.Timing(connect=1.0, read=1.2, greet=1.5)
+    tcp = sorted(ports)[:12]
+    res = sp.detect([(ip, p, "tcp") for p in tcp] + [(ip, 161, "udp")], workers=6, timing=quick, cancel=cancel)
+    services = [r for r in res if r["proto"] == "tcp" or r["status"] == "confirmed"]
+    stack = op.observe(ip, tcp[0] if tcp else None, ttl=ttl, cancel=cancel)
+    return {"services": services, "stack": stack}
+
+
 def fingerprint(ip, open_ports, ssdp_rec):
     out = {"netbios": netbios_name(ip), "mdns": mdns_name(ip), "upnp": {}, "http": {}, "snmp": {}, "tls": {}}
     if ssdp_rec and ssdp_rec.get("location"):
@@ -1266,9 +1521,13 @@ def fingerprint(ip, open_ports, ssdp_rec):
             if out["http"]:
                 break
     # SNMP is asked of every host, not only ones with 161 in open_ports: that list comes from the TCP
-    # sweep, and SNMP is UDP, so it would never appear there. One short datagram per host, and silence
-    # is the normal answer - see snmp_get.
-    out["snmp"] = snmp_get(ip)
+    # sweep, and SNMP is UDP, so it would never appear there. 5.0: v1/v2c only with a community the operator
+    # allowed (no guessing); every host gets the credential-free SNMPv3 engine discovery instead, which
+    # names the agent's maker (enterprise number) - see netscout_intel.svcprobe.
+    comms = snmp_fallback_communities()
+    out["snmp"] = snmp_get(ip, communities=comms) if comms else {}
+    ex5 = identify_extras(ip, open_ports)
+    out["services"], out["stack"] = ex5.get("services", []), ex5.get("stack", {})
     # The first TLS port that actually completes a handshake. Most hosts have none and cost one refused
     # connection; the ones that do hand back their certificate's expiry, which nothing else reports.
     for p in TLS_PORTS:
@@ -1276,6 +1535,17 @@ def fingerprint(ip, open_ports, ssdp_rec):
             out["tls"] = tls_cert(ip, p)
             if out["tls"]:
                 break
+    if set(open_ports) & PRINTER_PORTS:
+        out["printer"] = printer_status(ip, open_ports, snmp=bool(comms))
+    # 4.1: an open SSH port says which OS / vendor built its server in its first line ("SSH-2.0-OpenSSH_9.6p1
+    # Ubuntu-3ubuntu13"): one connect, one read - evidence for the identity ledger (a hint, not proof)
+    ssh = next((r for r in out["services"] if r.get("service") == "ssh" and r["banner"].startswith("SSH-")), None)
+    if ssh:
+        out["ssh"] = ssh["banner"][:160]
+    elif 22 in open_ports and not out["services"]:
+        b = grab_banner(ip, 22)
+        if b and b.startswith("SSH-"):
+            out["ssh"] = b[:160]
     return out
 
 
@@ -1519,10 +1789,19 @@ def identify(dev, gateway):
     brand = brand_of(blob, up.get("brand") or dev["vendor"])
     if hint and hint[2] and not brand:
         brand = hint[2]
+    # the maker as the device itself states it outranks a MAC prefix that only names the network chip:
+    # its SNMP enterprise number, or the manufacturer a printer reports over IPP
+    ent_brand, ent_os = snmp_enterprise((dev.get("snmp") or {}).get("sysobjectid"))
+    prt = dev.get("printer") or {}
+    said = ent_brand or (brand_of(str(prt.get("maker", "")).lower(), "") if prt.get("maker") else "")
+    if said and (not brand or CHIP_VENDOR_RX.search(brand)):
+        brand = said
     model = up.get("model", "") or (hint[3] if hint else "") or dev.get("wsd_model", "")
     if not model and web.get("title", "").lower() not in GENERIC_TITLES and len(web.get("title", "")) <= 40:
         model = web["title"]
     osg = "" if not ttl else ("Unix-like" if ttl <= 64 else "Windows" if ttl <= 128 else "Network gear")
+    if ent_os and osg != ent_os:
+        osg = ent_os                       # Net-SNMP / Microsoft's agent: the OS family, stated
     has = lambda *words: any(re.search(w, blob) for w in words)
     # hostnames glue separators and model numbers onto product names ("Galaxy-Book3", "XPS13", "NUC11"),
     # so split letter<->digit boundaries and treat - and _ as spaces before matching the model-line tables
@@ -1585,6 +1864,31 @@ def identify(dev, gateway):
         kind, word = "IoT", "Network device"
     if kind in ("Unknown", "IoT") and hint and hint[4]:
         kind, word = "Computer", ("Mac" if brand == "Apple" else "Computer")
+    if prt.get("source") and dev["ip"] != gateway:
+        # it answered as a printer (IPP / Printer-MIB): a printer, whatever file-sharing ports it also runs
+        kind, word = "Printer", "Printer"
+        model = prt.get("model") or model
+    # recognition 2.0: what the device said about itself - its own API, its Bonjour TXT, its UPnP device
+    # type, its web interface - strongest first. A self-identification decides the kind when it is strong
+    # (or the guess so far is generic), and supplies the exact maker, model and the name its owner gave it.
+    idents = [i for i in list(dev.get("idents") or []) + [mdns_identity(dev), upnp_identity(dev), web_identity(dev)] if i]
+    idents.sort(key=lambda i: -i.get("strength", 0))
+    top = idents[0] if idents else None
+    if top:
+        if top.get("kind") and dev["ip"] != gateway and not prt.get("source") and \
+                (top["strength"] >= 0.9 or kind in ("Unknown", "IoT", "Computer", "Network")):
+            kind, word = top["kind"], top.get("word") or word
+        elif dev["ip"] == gateway and top.get("kind") in ("Router", "Network") and top.get("word"):
+            word = top["word"]
+        if top.get("vendor"):
+            tb = brand_of(top["vendor"].lower(), "") or top["vendor"]
+            if not brand or CHIP_VENDOR_RX.search(brand) or top["strength"] >= 0.9:
+                brand = tb
+        if top.get("model"):
+            model = top["model"]
+        if top.get("name") and top["strength"] >= 0.9:
+            name = top["name"]
+    dev["idents"] = idents
 
     # A recognised model line names its maker, and that beats a MAC prefix that only names the network
     # card's maker ("TUF" + an Intel Wi-Fi card = ASUS TUF). A real OEM prefix (Dell, Lenovo...) is kept.
@@ -1623,8 +1927,42 @@ def identify(dev, gateway):
             label = first[:90] if first else label
             if kind in ("Unknown", "IoT") and re.search(r"(?i)switch|router|ios|junos|procurve|aruba|fortigate|mikrotik", descr):
                 kind = "Network"
+    if prt.get("model"):
+        # a printer's own make-and-model is cleaner than its SNMP banner ("HP ETHERNET MULTI-ENVIRONMENT...")
+        pm = prt["model"]
+        label = pm if (not brand or pm.lower().startswith(brand.lower())) else f"{brand} {pm}"
+    elif top and top.get("label") and top["strength"] >= 0.88:
+        label = top["label"]                   # "Roku Ultra", "Sonos One", "Apple MacBook Pro 14\" (M3, 2023)"
+    smb = dev.get("smb") or {}
+    if smb.get("os"):
+        osg = smb["os"]                        # "Windows 11 23H2 (build 22631)" - stated, not guessed from TTL
+        name = name or smb.get("nb_computer", "")
+    elif top and top.get("os"):
+        osg = top["os"]
     dev.update(type=kind, brand=brand, model=model, name=name, os=osg, label=label or "Unknown device")
+    tev = type_evidence(dev, gateway, brand, osg, hint, (wsd_kind, wsd_word), blob, lap_line, desk_line, (rdns, name))
+    dev["confidence"], dev["evidence"] = type_confidence(kind, tev)
+    # 5.0: one OS verdict from every clue (TTL, TCP stack, SMB, the identified services, the device's own
+    # announcements) - netscout_intel.osprobe. The OS column shows it; "os_verdict" keeps family, distribution,
+    # version, confidence, candidates and the evidence. Unknown and conflicting stay visibly unknown.
+    try:
+        from netscout_intel import osprobe as _op
+    except ImportError:
+        _op = None
+    if _op is not None:
+        v = _op.verdict_for_device(dev)
+        if v["evidence"]:
+            dev["os_verdict"] = v
+            ttl_only = osg in ("", "Unix-like", "Windows", "Network gear")
+            if v["status"] in ("identified", "probable", "conflicting") or ttl_only:
+                dev["os"] = v["display"]
+    # 4.0: the raw signals behind the verdict - for AND against - kept for the evidence ledger
+    dev["type_evidence"] = [{"kind": k, "weight": round(float(w), 2), "reason": r} for k, w, r in tev]
     dev["risk"], dev["risk_notes"] = risk_summary(ports)
+    if smb.get("eol"):                         # a Windows that no longer gets security fixes
+        sev = "HIGH" if re.search(r"Windows (7|XP|Vista)", smb.get("os", "")) else "MEDIUM"
+        dev["risk_notes"] = list(dev["risk_notes"]) + [smb["eol"]]
+        dev["risk"] = worst([dev["risk"] if dev["risk"] != "NONE" else "", sev]) or sev
     # an outdated / known-vulnerable web server announced in its own Server header
     wv = banner_vulns(web.get("server", ""))
     if wv:
@@ -1641,6 +1979,1200 @@ def identify(dev, gateway):
         elif dev["risk"] in ("NONE", "LOW"):
             dev["risk"] = "LOW" if dev["risk"] == "NONE" else dev["risk"]
     return dev
+
+
+# ===================================================================== device intelligence
+# v1.6.0: devices are identified from what they SAY about themselves wherever they will say it, and every
+# verdict carries a confidence and the evidence behind it.
+#   * Printers are asked directly - over IPP (Get-Printer-Attributes, the query every OS print dialog
+#     sends) and the standard Printer-MIB over SNMP - for their exact model, state, alerts, toner / ink
+#     levels, page count and serial number. Read-only, the same questions Windows and macOS ask.
+#   * An SNMP agent's sysObjectID names its maker by IANA enterprise number - exact, where a MAC prefix
+#     only names whoever made the network chip.
+#   * The verdict is scored: each independent signal (self-announcement, open ports, maker, names, TTL)
+#     adds weight, signals for something else subtract, and the device's detail view shows why.
+SNMP_ENTERPRISES = {2: "IBM", 9: "Cisco", 11: "HP", 43: "3Com", 171: "D-Link", 207: "Allied Telesis", 232: "HP",
+                    236: "Samsung", 253: "Xerox", 318: "APC", 367: "Ricoh", 368: "Axis", 534: "Eaton", 641: "Lexmark",
+                    674: "Dell", 789: "NetApp", 872: "AVM FRITZ!", 890: "Zyxel", 1248: "Epson", 1347: "Kyocera",
+                    1602: "Canon", 1916: "Extreme Networks", 1991: "Brocade", 2001: "OKI", 2011: "Huawei",
+                    2435: "Brother", 2620: "Check Point", 2636: "Juniper", 3375: "F5", 4526: "Netgear",
+                    6527: "Nokia", 6574: "Synology", 6876: "VMware", 11863: "TP-Link", 12356: "Fortinet",
+                    14823: "Aruba", 14988: "MikroTik", 18334: "Konica Minolta", 24681: "QNAP",
+                    25461: "Palo Alto Networks", 25506: "H3C", 41112: "Ubiquiti"}
+SNMP_ENTERPRISE_OS = {8072: "Unix-like", 311: "Windows"}
+PRINTER_PORTS = {631, 9100, 515}
+_PRINTER_SVC = ("_ipp", "_ipps", "_printer", "_pdl-datastream", "_scanner", "_uscan")
+IPP_ATTRS = ("printer-make-and-model", "printer-name", "printer-info", "printer-location", "printer-state",
+             "printer-state-reasons", "printer-state-message", "marker-names", "marker-levels", "marker-colors",
+             "marker-types", "marker-low-levels", "printer-uuid", "printer-firmware-string-version",
+             "printer-device-id", "printer-more-info", "queued-job-count", "printer-is-accepting-jobs",
+             "printer-impressions-completed", "printer-up-time")
+_PRT_OIDS = {"1.3.6.1.2.1.25.3.2.1.3.1": "model",        # hrDeviceDescr.1
+             "1.3.6.1.2.1.25.3.5.1.1.1": "hr_status",    # hrPrinterStatus.1
+             "1.3.6.1.2.1.25.3.5.1.2.1": "hr_errors",    # hrPrinterDetectedErrorState.1 (bit string)
+             "1.3.6.1.2.1.43.5.1.1.17.1": "serial",      # prtGeneralSerialNumber.1
+             "1.3.6.1.2.1.43.10.2.1.4.1.1": "pages",     # prtMarkerLifeCount.1.1
+             "1.3.6.1.2.1.43.16.5.1.2.1.1": "display"}   # prtConsoleDisplayBufferText.1.1
+_PRT_SUPPLIES = "1.3.6.1.2.1.43.11.1.1"                  # prtMarkerSuppliesTable
+_PRT_COLORANTS = "1.3.6.1.2.1.43.12.1.1.4.1"            # prtMarkerColorantValue.1.x
+_HR_ERROR_BITS = ("paper low", "out of paper", "toner low", "toner empty", "cover open", "paper jam", "offline",
+                  "service requested", "paper tray missing", "output tray missing", "supply missing",
+                  "output tray almost full", "output tray full", "paper tray empty", "maintenance overdue")
+_SUPPLY_TYPES = {3: "toner", 4: "waste toner", 5: "ink", 6: "ink cartridge", 7: "ink ribbon", 8: "waste ink",
+                 9: "drum", 10: "developer", 15: "fuser", 18: "transfer unit", 19: "toner cartridge", 20: "fuser oil"}
+_REASON_TEXT = {"media-empty": "out of paper", "media-needed": "paper needed", "media-low": "paper low",
+                "media-jam": "paper jam", "toner-low": "toner low", "toner-empty": "toner empty",
+                "marker-supply-low": "ink / toner low", "marker-supply-empty": "ink / toner empty",
+                "marker-waste-almost-full": "waste container almost full", "marker-waste-full": "waste container full",
+                "door-open": "door open", "cover-open": "cover open", "input-tray-missing": "paper tray missing",
+                "output-area-almost-full": "output tray almost full", "output-area-full": "output tray full",
+                "offline": "offline", "paused": "paused", "spool-area-full": "print queue full",
+                "developer-low": "developer low", "developer-empty": "developer empty", "opc-near-eol": "drum near end of life",
+                "opc-life-over": "drum at end of life", "fuser-over-temp": "fuser too hot", "shutdown": "shutting down",
+                "connecting-to-device": "connecting", "stopped-partly": "partly stopped", "moving-to-paused": "pausing",
+                "other": "needs attention"}
+_HEX_COLORS = {"#000000": "black", "#00ffff": "cyan", "#ff00ff": "magenta", "#ffff00": "yellow",
+               "#ffffff": "white", "#808080": "grey", "#ff0000": "red", "#0000ff": "blue", "#00ff00": "green"}
+
+
+def snmp_enterprise(objid):
+    """(brand, os_hint) from an SNMP sysObjectID such as 1.3.6.1.4.1.11.2.3.9.1 (11 = HP)."""
+    m = re.match(r"^\.?1\.3\.6\.1\.4\.1\.(\d+)(?:\.|$)", str(objid or ""))
+    if not m:
+        return "", ""
+    num = int(m.group(1))
+    return SNMP_ENTERPRISES.get(num, ""), SNMP_ENTERPRISE_OS.get(num, "")
+
+
+def _snmp_raw_values(data):
+    """{oid: (tag, raw bytes)} from an SNMP response - like _snmp_values, but undecoded (bit strings and
+    signed values survive)."""
+    out = {}
+    try:
+        _t, body, _ = _ber_parse(data, 0)
+        i = 0
+        for _ in range(2):                                  # version, community
+            _, _, i = _ber_parse(body, i)
+        _pt, pdu, _ = _ber_parse(body, i)
+        j = 0
+        for _ in range(3):                                  # request-id, error-status, error-index
+            _, _, j = _ber_parse(pdu, j)
+        _lt, vbl, _ = _ber_parse(pdu, j)
+        k = 0
+        while k < len(vbl):
+            _vt, vb, k = _ber_parse(vbl, k)
+            _ot, oidb, m = _ber_parse(vb, 0)
+            xtag, xval, _ = _ber_parse(vb, m)
+            out[_oid_str(oidb)] = (xtag, xval)
+    except (IndexError, ValueError, TypeError):
+        pass
+    return out
+
+
+def snmp_get_raw(ip, oids, communities=("public",), timeout=0.8, port=161):
+    """Read-only SNMP v2c GET returning {oid: (tag, raw bytes)} for the OIDs that exist ({} if no answer)."""
+    for community in communities:
+        varbinds = b"".join(_ber_tlv(0x30, _ber_oid(o) + _ber_tlv(0x05, b"")) for o in oids)
+        rid = random.randint(1, 0x7FFFFFFF)
+        pdu = _ber_tlv(0xA0, _ber_int(rid) + _ber_int(0) + _ber_int(0) + _ber_tlv(0x30, varbinds))
+        pkt = _ber_tlv(0x30, _ber_int(1) + _ber_tlv(0x04, community.encode()) + pdu)
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(timeout)
+            s.sendto(pkt, (ip, port))
+            deadline = time.monotonic() + timeout
+            while True:
+                data, _ = s.recvfrom(8192)
+                if _snmp_reqid(data) == rid:
+                    break
+                if time.monotonic() >= deadline:
+                    raise socket.timeout()
+        except Exception:
+            continue
+        finally:
+            if s is not None:
+                s.close()
+        got = {o: tv for o, tv in _snmp_raw_values(data).items() if tv[0] not in (0x05, 0x80, 0x81, 0x82)}
+        if got:
+            return got
+    return {}
+
+
+def _ipp_attr(tag, name, value):
+    n = name.encode("utf-8")
+    v = value if isinstance(value, bytes) else str(value).encode("utf-8")
+    return bytes([tag]) + struct.pack("!H", len(n)) + n + struct.pack("!H", len(v)) + v
+
+
+def _ipp_request(uri, attrs=IPP_ATTRS, request_id=1):
+    """An IPP/1.1 Get-Printer-Attributes request (RFC 8011) for `uri`."""
+    body = b"\x01\x01\x00\x0b" + struct.pack("!I", request_id) + b"\x01"
+    body += _ipp_attr(0x47, "attributes-charset", "utf-8")
+    body += _ipp_attr(0x48, "attributes-natural-language", "en")
+    body += _ipp_attr(0x45, "printer-uri", uri)
+    for i, a in enumerate(attrs):
+        body += _ipp_attr(0x44, "requested-attributes" if i == 0 else "", a)   # extra values: empty name
+    return body + b"\x03"
+
+
+def _ipp_parse(data):
+    """(status, {name: [values]}) from an IPP response, or None. Integers/enums as int, booleans as bool,
+    text-like values as str; collections and other binary values are skipped."""
+    if len(data) < 9:
+        return None
+    status = struct.unpack("!H", data[2:4])[0]
+    out, name, i = {}, None, 8
+    try:
+        while i < len(data):
+            tag = data[i]
+            i += 1
+            if tag == 0x03:                                 # end-of-attributes
+                break
+            if tag < 0x10:                                  # a new attribute group
+                name = None
+                continue
+            nlen = struct.unpack("!H", data[i:i + 2])[0]
+            nm = data[i + 2:i + 2 + nlen].decode("utf-8", "replace")
+            i += 2 + nlen
+            vlen = struct.unpack("!H", data[i:i + 2])[0]
+            raw = data[i + 2:i + 2 + vlen]
+            i += 2 + vlen
+            if nm:
+                name = nm
+            if name is None or tag in (0x34, 0x37, 0x4A):  # collection markers: not used here
+                continue
+            if tag in (0x21, 0x23) and len(raw) == 4:
+                val = struct.unpack("!i", raw)[0]
+            elif tag == 0x22:
+                val = bool(raw[0]) if raw else False
+            elif tag in (0x35, 0x36) and len(raw) >= 4:     # text/name WithLanguage
+                ll = struct.unpack("!H", raw[:2])[0]
+                tl = struct.unpack("!H", raw[2 + ll:4 + ll])[0]
+                val = raw[4 + ll:4 + ll + tl].decode("utf-8", "replace")
+            elif 0x41 <= tag <= 0x49:
+                val = raw.decode("utf-8", "replace")
+            else:
+                continue
+            out.setdefault(name, []).append(val)
+    except (struct.error, IndexError):
+        pass
+    return status, out
+
+
+def ipp_printer_attributes(ip, port=631, timeout=2.0):
+    """Ask a printer for its attributes over IPP. {name: [values]}, or {} when it isn't an IPP printer.
+    Tries the usual endpoints (/ipp/print, /ipp, /); switches to IPPS (TLS) when the printer demands it."""
+    for path in ("/ipp/print", "/ipp", "/"):
+        for tls in (False, True):
+            conn = None
+            try:
+                if tls:
+                    ctx = ssl.create_default_context()
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE           # printers use self-signed certificates
+                    conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
+                else:
+                    conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+                uri = f"ipp{'s' if tls else ''}://{ip}:{port}{path}"
+                conn.request("POST", path, body=_ipp_request(uri),
+                             headers={"Content-Type": "application/ipp", "User-Agent": "NetScout"})
+                r = conn.getresponse()
+                data = r.read(262144)
+                if r.status == 426 and not tls:              # "upgrade to TLS"
+                    continue
+                ctype = (r.getheader("Content-Type") or "").split(";")[0].strip().lower()
+                if r.status != 200 or ctype != "application/ipp":
+                    break                                     # not this endpoint: next path
+                parsed = _ipp_parse(data)
+                if parsed and parsed[0] < 0x0400 and parsed[1]:
+                    return parsed[1]
+                break
+            except (socket.timeout, ConnectionRefusedError):
+                return {}                                     # nothing listens: no other path will help
+            except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
+                if tls:
+                    break
+                continue                                      # plain HTTP rejected: try TLS on this path
+            finally:
+                if conn is not None:
+                    conn.close()
+    return {}
+
+
+def _ieee1284(devid):
+    """{"MFG", "MDL", "SN", ...} from an IEEE-1284 device id ("MFG:HP;MDL:LaserJet M404;SN:PHB1234;")."""
+    out = {}
+    for part in str(devid or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            k = k.strip().upper()
+            k = {"MANUFACTURER": "MFG", "MODEL": "MDL", "SERIALNUMBER": "SN", "SERN": "SN"}.get(k, k)
+            if v.strip():
+                out.setdefault(k, v.strip())
+    return out
+
+
+def _reason_text(r):
+    """IPP printer-state-reasons keyword -> words, severity kept: 'toner-low-report' -> 'toner low'."""
+    r = str(r or "").strip().lower()
+    sev = ""
+    for suf in ("-error", "-warning", "-report"):
+        if r.endswith(suf):
+            r, sev = r[:-len(suf)], suf[1:]
+            break
+    txt = _REASON_TEXT.get(r, r.replace("-", " "))
+    return f"{txt} ({sev})" if sev in ("error", "warning") else txt
+
+
+def _color_word(c):
+    c = str(c or "").strip().lower()
+    if c.startswith("#") and len(c) > 7:                      # "#00FFFF#FF00FF": a multi-colour cartridge
+        return "colour"
+    return _HEX_COLORS.get(c, "" if c in ("", "none") else c)
+
+
+def _printer_from_ipp(out, a):
+    g = (lambda k: (a.get(k) or [None])[0])
+    dev_id = _ieee1284(g("printer-device-id"))
+    model = str(g("printer-make-and-model") or dev_id.get("MDL") or "").strip()
+    if model:
+        out["model"] = model
+    if dev_id.get("MFG"):
+        out["maker"] = dev_id["MFG"]
+    st = g("printer-state")
+    if st in (3, 4, 5):
+        out["state"] = {3: "idle", 4: "printing", 5: "stopped"}[st]
+    alerts = [_reason_text(r) for r in (a.get("printer-state-reasons") or []) if isinstance(r, str) and r != "none"]
+    if alerts:
+        out["alerts"] = alerts
+    names, levels = a.get("marker-names") or [], a.get("marker-levels") or []
+    colors, types, lows = a.get("marker-colors") or [], a.get("marker-types") or [], a.get("marker-low-levels") or []
+    sup = []
+    for i, nm in enumerate(names):
+        lvl = levels[i] if i < len(levels) else None
+        low = lows[i] if i < len(lows) and isinstance(lows[i], int) else None
+        sup.append({"name": str(nm), "color": _color_word(colors[i]) if i < len(colors) else "",
+                    "kind": str(types[i]).replace("-", " ") if i < len(types) else "",
+                    "level": lvl if isinstance(lvl, int) and 0 <= lvl <= 100 else None,
+                    "some_left": lvl == -3, "low_at": low})
+    if sup:
+        out["supplies"] = sup
+    for key, attr in (("pages", "printer-impressions-completed"), ("queued", "queued-job-count")):
+        if isinstance(g(attr), int) and g(attr) >= 0:
+            out[key] = g(attr)
+    for key, attr in (("location", "printer-location"), ("firmware", "printer-firmware-string-version"),
+                      ("admin_url", "printer-more-info"), ("message", "printer-state-message"),
+                      ("queue_name", "printer-name")):
+        if g(attr):
+            out[key] = str(g(attr))[:120]
+    if dev_id.get("SN"):
+        out["serial"] = dev_id["SN"]
+    if g("printer-is-accepting-jobs") is False:
+        out.setdefault("alerts", []).append("not accepting jobs")
+    out.setdefault("source", []).append("IPP")
+
+
+def _printer_from_snmp(out, ip):
+    raw = snmp_get_raw(ip, list(_PRT_OIDS))
+    if not raw:
+        return
+    vals = {_PRT_OIDS[o]: tv for o, tv in raw.items() if o in _PRT_OIDS}
+    text = (lambda k: vals[k][1].decode("utf-8", "replace").strip("\x00 \r\n") if k in vals and vals[k][0] == 0x04 else "")
+    num = (lambda k: int.from_bytes(vals[k][1], "big", signed=vals[k][0] == 0x02)
+           if k in vals and vals[k][0] in (0x02, 0x41, 0x42) and vals[k][1] else None)
+    if text("model") and not out.get("model"):
+        out["model"] = text("model")
+    if not out.get("state") and num("hr_status") in (3, 4, 5):
+        out["state"] = {3: "idle", 4: "printing", 5: "warming up"}[num("hr_status")]
+    if "hr_errors" in vals and vals["hr_errors"][0] == 0x04:
+        bits = vals["hr_errors"][1]
+        found = [_HR_ERROR_BITS[b] for b in range(min(len(bits) * 8, len(_HR_ERROR_BITS)))
+                 if bits[b // 8] & (0x80 >> (b % 8))]
+        if found:
+            have = set(out.get("alerts") or [])
+            out["alerts"] = list(out.get("alerts") or []) + [f for f in found if f not in have]
+    if text("serial") and not out.get("serial"):
+        out["serial"] = text("serial")
+    if num("pages") is not None and num("pages") >= 0 and "pages" not in out:
+        out["pages"] = num("pages")
+    if text("display"):
+        out["display"] = text("display")[:80]
+    if not out.get("supplies"):
+        try:
+            table = snmp_walk(ip, _PRT_SUPPLIES, communities=("public",), timeout=0.8, limit=256)
+            colorants = snmp_walk(ip, _PRT_COLORANTS, communities=("public",), timeout=0.8, limit=64)
+        except Exception:
+            table, colorants = {}, {}
+        rows = {}
+        for oid, v in table.items():
+            parts = oid[len(_PRT_SUPPLIES) + 1:].split(".")
+            if len(parts) == 3:                             # column . hrDeviceIndex . supply index
+                rows.setdefault(int(parts[2]), {})[int(parts[0])] = v
+        sup = []
+        for idx in sorted(rows):
+            r = rows[idx]
+            desc, mx, lvl = str(r.get(6) or "").strip(), r.get(8), r.get(9)
+            if not desc:
+                continue
+            level = None
+            if isinstance(mx, int) and mx > 0 and isinstance(lvl, int) and lvl >= 0:
+                level = max(0, min(100, round(100.0 * lvl / mx)))
+            col = colorants.get(f"{_PRT_COLORANTS}.{r.get(3)}") if r.get(3) else ""
+            sup.append({"name": desc[:60], "color": str(col or "").strip().lower(),
+                        "kind": _SUPPLY_TYPES.get(r.get(5), ""), "level": level, "some_left": lvl == -3,
+                        "low_at": None})
+        if sup:
+            out["supplies"] = sup
+    out.setdefault("source", []).append("SNMP")
+
+
+def printer_status(ip, ports=(), timeout=2.0, snmp=True):
+    """Everything a printer reports about itself, read-only: {"model", "maker", "state", "alerts",
+    "supplies": [{"name", "color", "kind", "level" (0-100 or None), "some_left", "low_at"}], "pages",
+    "serial", "location", "firmware", "admin_url", "queued", "message", "display", "source"}. Asks IPP when
+    port 631 is open (or ports unknown), then the Printer-MIB over SNMP for whatever is still missing.
+    {} when the device answered neither."""
+    out = {}
+    ports = set(ports or ())
+    if not ports or 631 in ports:
+        try:
+            attrs = ipp_printer_attributes(ip, timeout=timeout)
+        except Exception:
+            attrs = {}
+        if attrs:
+            _printer_from_ipp(out, attrs)
+    if snmp and not (out.get("supplies") and out.get("serial") and "pages" in out):
+        try:
+            _printer_from_snmp(out, ip)
+        except Exception:
+            pass
+    return out
+
+
+def supply_low(s):
+    """True when a supply is at or below its low mark (the printer's own, else 15 %)."""
+    lvl = s.get("level")
+    if lvl is None:
+        return False
+    return lvl <= (s.get("low_at") if isinstance(s.get("low_at"), int) and s.get("low_at") > 0 else 15)
+
+
+def printer_lines(dev):
+    """Readable status block for one printer device: state, alerts, each supply with a level bar."""
+    p = dev.get("printer") or {}
+    if not p:
+        return []
+    head = f"{dev.get('label') or p.get('model') or 'Printer'}  ({dev.get('ip', '')})"
+    lines = [head]
+    bits = []
+    if p.get("state"):
+        bits.append(p["state"].upper())
+    if isinstance(p.get("pages"), int):
+        bits.append(f"{p['pages']:,} pages printed".replace(",", "'"))
+    if p.get("queued"):
+        bits.append(f"{p['queued']} job(s) waiting")
+    if bits:
+        lines.append("   " + " | ".join(bits))
+    for a in p.get("alerts") or []:
+        lines.append(f"   ! {a}")
+    if p.get("display"):
+        lines.append(f"   panel: {p['display']}")
+    for s in p.get("supplies") or []:
+        nm = (s.get("color") + " " if s.get("color") and s["color"] not in s["name"].lower() else "") + s["name"]
+        if s.get("level") is not None:
+            bar = "#" * (s["level"] // 10) + "." * (10 - s["level"] // 10)
+            lines.append(f"   {nm[:34]:<35}[{bar}] {s['level']:>3}%" + ("  LOW - order a replacement" if supply_low(s) else ""))
+        else:
+            lines.append(f"   {nm[:34]:<35}" + ("some left (level not reported)" if s.get("some_left") else "level not reported"))
+    extra = [f"{k}: {p[k]}" for k in ("serial", "location", "firmware") if p.get(k)]
+    if extra:
+        lines.append("   " + " | ".join(extra))
+    if p.get("admin_url"):
+        lines.append(f"   web page: {p['admin_url']}")
+    lines.append(f"   (read over {', '.join(p.get('source') or [])})")
+    return lines
+
+
+def printer_summary(p):
+    """One line for a detail bar: state, alerts, supply levels (LOW flagged), pages, serial."""
+    bits = [p.get("state") or ""] + list(p.get("alerts") or [])
+    sup = [f"{(s.get('color') or s.get('name') or '')[:16]} {s['level']}%" + (" LOW" if supply_low(s) else "")
+           for s in (p.get("supplies") or []) if s.get("level") is not None]
+    if sup:
+        bits.append(", ".join(sup))
+    if isinstance(p.get("pages"), int):
+        bits.append(f"{p['pages']:,} pages".replace(",", "'"))
+    if p.get("serial"):
+        bits.append(f"SN {p['serial']}")
+    return " | ".join(b for b in bits if b) or "answered as a printer"
+
+
+def printer_candidate(dev):
+    """Worth asking for printer status: printer ports open, printer services announced, or said so."""
+    ports = set(dev.get("ports") or [])
+    svcs = " ".join(dev.get("mdns_svc") or []).lower()
+    wsd = dev.get("wsd_kind") or ("", "")
+    return bool(ports & PRINTER_PORTS) or any(s in svcs for s in _PRINTER_SVC) or (wsd and wsd[0] == "Printer")
+
+
+_FAMILY = {"Laptop": "computer", "Desktop": "computer", "Computer": "computer", "Router": "network",
+           "Network": "network"}
+
+
+def _family(kind):
+    return _FAMILY.get(kind, kind)
+
+
+def type_evidence(dev, gateway, brand, osg, hint, wsd, blob, lap_line, desk_line, names=("", "")):
+    """Independent signals about what a device is: [(kind, weight 0..1, reason)]."""
+    ev = []
+    ports = set(dev.get("ports") or [])
+    has = (lambda rx: re.search(rx, blob))
+    if dev.get("ip") == gateway:
+        ev.append(("Router", 0.97, "it is your network's gateway"))
+    for i in (dev.get("idents") or [])[:2]:
+        if i.get("kind"):
+            what = i.get("label") or " ".join(x for x in (i.get("vendor"), i.get("model")) if x) or i.get("word")
+            ev.append((i["kind"], i["strength"], f"identified itself via {i['source']}" + (f": {what}" if what else "")))
+    smb_os = (dev.get("smb") or {}).get("os", "")
+    if smb_os.startswith("Windows"):
+        ev.append(("Server" if smb_os.startswith("Windows Server") else "Computer", 0.8, f"reports {smb_os} over SMB"))
+    elif smb_os:
+        ev.append(("Server", 0.4, f"runs {smb_os}"))
+    p = dev.get("printer") or {}
+    if "IPP" in (p.get("source") or []):
+        ev.append(("Printer", 0.97, f"answered as a printer over IPP{': ' + p['model'] if p.get('model') else ''}"))
+    elif "SNMP" in (p.get("source") or []):
+        ev.append(("Printer", 0.93, "reports printer status (Printer-MIB over SNMP)"))
+    if wsd and wsd[0]:
+        ev.append((wsd[0], 0.9, f"announces itself as {wsd[1] or wsd[0]} (WS-Discovery)"))
+    if hint:
+        svc = ", ".join(sorted(dev.get("mdns_svc") or [])[:3])
+        ev.append((hint[0], 0.6 if hint[4] else 0.85, f"announces {svc or 'its services'} over Bonjour/mDNS"))
+    sd = ((dev.get("snmp") or {}).get("sysdescr") or "").strip()
+    if sd:
+        first = sd.splitlines()[0][:60]
+        if re.search(r"(?i)switch|router|ios|junos|procurve|routeros|fortigate|firewall|access point|edgeos", sd):
+            ev.append(("Network", 0.85, f"SNMP describes it as '{first}'"))
+        elif re.search(r"(?i)printer|laserjet|jetdirect|officejet|imagerunner|bizhub|workcentre", sd):
+            ev.append(("Printer", 0.85, f"SNMP describes it as '{first}'"))
+        elif re.search(r"(?i)windows", sd):
+            ev.append(("Computer", 0.6, f"SNMP: '{first}'"))
+    sig = (("Printer", {631: "IPP", 9100: "JetDirect", 515: "LPD"}, 0.55),
+           ("Camera", {554: "RTSP", 8554: "RTSP", 37777: "DVR"}, 0.55),
+           ("TV/Media", {8008: "Cast", 8009: "Cast", 1400: "Sonos", 7000: "AirPlay", 8060: "Roku"}, 0.5),
+           ("Phone", {62078: "iPhone sync"}, 0.7),
+           ("Computer", {135: "RPC", 139: "NetBIOS", 445: "SMB", 3389: "RDP", 548: "AFP", 5900: "VNC", 22: "SSH"}, 0.3))
+    for kind, table, w in sig:
+        hit = sorted(p_ for p_ in ports if p_ in table)
+        if hit:
+            ev.append((kind, 1 - (1 - w) ** min(len(hit), 3),
+                       "open port" + ("s " if len(hit) > 1 else " ") + ", ".join(f"{p_} ({table[p_]})" for p_ in hit)))
+    for kind, group, w in (("Printer", PRINTER_B, 0.55), ("Camera", CAMERA_B, 0.55), ("TV/Media", MEDIA_B, 0.45),
+                           ("Network", NET_B, 0.45), ("IoT", IOT_B, 0.55), ("Server", SERVER_B, 0.5),
+                           ("Phone", PHONE_B, 0.35)):
+        if brand in group:
+            ev.append((kind, w, f"made by {brand}"))
+    for kind, rx, w in (("Printer", r"printer|laserjet|officejet|deskjet|ecotank|pixma|\bmfc-|imagerunner|bizhub", 0.6),
+                        ("Camera", r"\bcam\b|camera|\bipc\b|\bnvr\b|\bdvr\b|doorbell", 0.6),
+                        ("Phone", r"iphone|ipad|android|galaxy-s|galaxy-a|pixel-|redmi|\bsm-", 0.65),
+                        ("TV/Media", r"chromecast|\btv\b|bravia|webos|roku|fire ?tv|apple ?tv|homepod|sonos|playstation|xbox", 0.55),
+                        ("Server", r"\bnas\b|diskstation|proxmox|esxi", 0.55),
+                        ("Network", r"router|fritz|gateway|access ?point|switch|repeater|mesh", 0.4)):
+        m = has(rx)
+        if m:
+            ev.append((kind, w, f"its names / web page mention '{m.group(0)}'"))
+    if lap_line:
+        ev.append(("Laptop", 0.65, f"model line {lap_line}"))
+    elif _hostpfx(names[0], names[1], which="laptop"):
+        ev.append(("Laptop", 0.6, "its name follows the laptop naming pattern (e.g. LAPTOP-...)"))
+    if not desk_line and _hostpfx(names[0], names[1], which="desktop"):
+        ev.append(("Desktop", 0.55, "its name follows the desktop naming pattern (e.g. DESKTOP-...)"))
+    if brand == "Raspberry Pi":
+        ev.append(("Computer", 0.6, "a Raspberry Pi"))
+    if brand == "Apple" and not set(dev.get("ports") or []) & COMPUTER_PORTS:
+        ev.append(("Phone", 0.3, "an Apple device with no computer services open"))
+    if desk_line:
+        ev.append(("Desktop", 0.55, f"model line {desk_line}"))
+    if osg == "Windows":
+        ev.append(("Computer", 0.3, "TTL 128 (Windows)"))
+    elif osg == "Network gear":
+        ev.append(("Network", 0.3, "TTL 255 (network gear)"))
+    if dev.get("random_mac") and not brand:
+        ev.append(("Phone", 0.3, "private (randomised) MAC, typical of phones"))
+    return ev
+
+
+def type_confidence(kind, evidence):
+    """(percent, reasons): how sure the verdict is. Agreeing signals combine (1 - product of misses); the
+    strongest signal for something else takes off up to half its excess over 0.5. 'Unknown' is 0."""
+    if kind == "Unknown":
+        return 0, [r for _k, _w, r in sorted(evidence, key=lambda e: -e[1])[:3]]
+    fam = _family(kind)
+    same = sorted([e for e in evidence if _family(e[0]) == fam], key=lambda e: -e[1])
+    other = sorted([e for e in evidence if _family(e[0]) != fam], key=lambda e: -e[1])
+    miss = 1.0
+    for _k, w, _r in same:
+        miss *= (1.0 - w)
+    conf = 1.0 - miss
+    if other:
+        conf -= 0.5 * max(0.0, other[0][1] - 0.5)
+    if not same:                                   # a fallback guess (maker / TTL only): say so
+        return 20, ["no direct sign - a best guess from the maker or TTL"] + \
+            [f"but: {r}" for _k, w, r in other[:2] if w >= 0.5]
+    pct = int(round(max(0.0, min(0.99, conf)) * 100))
+    reasons = [r for _k, _w, r in same[:5]] + [f"but: {r}" for _k, w, r in other[:2] if w >= 0.5]
+    return pct, reasons
+
+
+# ===================================================================== recognition 2.0: devices identify themselves
+# Most devices on a home or office network will tell you exactly what they are - if you ask the way their
+# own app does. These are the same read-only "who are you?" questions Google Home, the Roku app, Sonos,
+# the Hue app, the Kasa app and Windows' own network browser ask, each sent only to a device that shows
+# the matching port or service. Nothing is logged in to, changed or controlled. What comes back - maker,
+# exact model, the name its owner gave it, the Windows version - outranks every guess from MAC prefixes,
+# port patterns or hostnames, and is shown as evidence ("identified itself via the Roku API").
+APPLE_NAMES = {
+    "iPhone12,1": "iPhone 11", "iPhone12,3": "iPhone 11 Pro", "iPhone12,5": "iPhone 11 Pro Max",
+    "iPhone12,8": "iPhone SE (2nd gen)", "iPhone13,1": "iPhone 12 mini", "iPhone13,2": "iPhone 12",
+    "iPhone13,3": "iPhone 12 Pro", "iPhone13,4": "iPhone 12 Pro Max", "iPhone14,2": "iPhone 13 Pro",
+    "iPhone14,3": "iPhone 13 Pro Max", "iPhone14,4": "iPhone 13 mini", "iPhone14,5": "iPhone 13",
+    "iPhone14,6": "iPhone SE (3rd gen)", "iPhone14,7": "iPhone 14", "iPhone14,8": "iPhone 14 Plus",
+    "iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max", "iPhone15,4": "iPhone 15",
+    "iPhone15,5": "iPhone 15 Plus", "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+    "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max", "iPhone17,3": "iPhone 16",
+    "iPhone17,4": "iPhone 16 Plus", "iPhone17,5": "iPhone 16e",
+    "MacBookAir10,1": "MacBook Air (M1, 2020)", "MacBookPro17,1": "MacBook Pro 13\" (M1, 2020)",
+    "MacBookPro18,1": "MacBook Pro 16\" (M1 Pro/Max, 2021)", "MacBookPro18,2": "MacBook Pro 16\" (M1 Pro/Max, 2021)",
+    "MacBookPro18,3": "MacBook Pro 14\" (M1 Pro/Max, 2021)", "MacBookPro18,4": "MacBook Pro 14\" (M1 Pro/Max, 2021)",
+    "Macmini9,1": "Mac mini (M1, 2020)", "iMac21,1": "iMac 24\" (M1, 2021)", "iMac21,2": "iMac 24\" (M1, 2021)",
+    "Mac13,1": "Mac Studio (M1 Max/Ultra, 2022)", "Mac13,2": "Mac Studio (M1 Max/Ultra, 2022)",
+    "Mac14,2": "MacBook Air 13\" (M2, 2022)", "Mac14,15": "MacBook Air 15\" (M2, 2023)",
+    "Mac14,7": "MacBook Pro 13\" (M2, 2022)", "Mac14,5": "MacBook Pro 14\" (M2 Pro/Max, 2023)",
+    "Mac14,9": "MacBook Pro 14\" (M2 Pro/Max, 2023)", "Mac14,6": "MacBook Pro 16\" (M2 Pro/Max, 2023)",
+    "Mac14,10": "MacBook Pro 16\" (M2 Pro/Max, 2023)", "Mac14,3": "Mac mini (M2, 2023)",
+    "Mac14,12": "Mac mini (M2 Pro, 2023)", "Mac14,13": "Mac Studio (M2 Max/Ultra, 2023)",
+    "Mac14,14": "Mac Studio (M2 Max/Ultra, 2023)", "Mac14,8": "Mac Pro (M2 Ultra, 2023)",
+    "Mac15,3": "MacBook Pro 14\" (M3, 2023)", "Mac15,6": "MacBook Pro 14\" (M3 Pro/Max, 2023)",
+    "Mac15,8": "MacBook Pro 14\" (M3 Pro/Max, 2023)", "Mac15,10": "MacBook Pro 14\" (M3 Pro/Max, 2023)",
+    "Mac15,7": "MacBook Pro 16\" (M3 Pro/Max, 2023)", "Mac15,9": "MacBook Pro 16\" (M3 Pro/Max, 2023)",
+    "Mac15,11": "MacBook Pro 16\" (M3 Pro/Max, 2023)", "Mac15,4": "iMac 24\" (M3, 2023)", "Mac15,5": "iMac 24\" (M3, 2023)",
+    "Mac15,12": "MacBook Air 13\" (M3, 2024)", "Mac15,13": "MacBook Air 15\" (M3, 2024)",
+    "Mac16,1": "MacBook Pro 14\" (M4, 2024)", "Mac16,6": "MacBook Pro 14\" (M4 Pro/Max, 2024)",
+    "Mac16,8": "MacBook Pro 14\" (M4 Pro/Max, 2024)", "Mac16,5": "MacBook Pro 16\" (M4 Pro/Max, 2024)",
+    "Mac16,7": "MacBook Pro 16\" (M4 Pro/Max, 2024)", "Mac16,2": "iMac 24\" (M4, 2024)", "Mac16,3": "iMac 24\" (M4, 2024)",
+    "Mac16,10": "Mac mini (M4, 2024)", "Mac16,11": "Mac mini (M4 Pro, 2024)",
+    "Mac16,12": "MacBook Air 13\" (M4, 2025)", "Mac16,13": "MacBook Air 15\" (M4, 2025)",
+    "AppleTV5,3": "Apple TV HD", "AppleTV6,2": "Apple TV 4K (1st gen)", "AppleTV11,1": "Apple TV 4K (2nd gen)",
+    "AppleTV14,1": "Apple TV 4K (3rd gen)", "AudioAccessory1,1": "HomePod", "AudioAccessory1,2": "HomePod",
+    "AudioAccessory5,1": "HomePod mini", "AudioAccessory6,1": "HomePod (2nd gen)"}
+_APPLE_ID_RX = re.compile(r"^(iPhone|iPad|iPod|MacBookPro|MacBookAir|MacBook|iMac|Macmini|MacPro|Mac|AppleTV|"
+                          r"AudioAccessory|Watch)\d+,\d+$")
+HOMEKIT_CATEGORY = {2: ("IoT", "HomeKit bridge"), 3: ("IoT", "Smart fan"), 4: ("IoT", "Garage door opener"),
+                    5: ("IoT", "Smart light"), 6: ("IoT", "Smart lock"), 7: ("IoT", "Smart plug"), 8: ("IoT", "Smart switch"),
+                    9: ("IoT", "Thermostat"), 10: ("IoT", "Sensor"), 11: ("IoT", "Alarm system"), 12: ("IoT", "Smart door"),
+                    13: ("IoT", "Smart window"), 14: ("IoT", "Blinds / shades"), 15: ("IoT", "Smart button"),
+                    16: ("Network", "Range extender"), 17: ("Camera", "IP Camera"), 18: ("Camera", "Video doorbell"),
+                    19: ("IoT", "Air purifier"), 20: ("IoT", "Heater"), 21: ("IoT", "Air conditioner"), 22: ("IoT", "Humidifier"),
+                    23: ("IoT", "Dehumidifier"), 28: ("IoT", "Sprinkler"), 29: ("IoT", "Smart faucet"), 30: ("IoT", "Shower"),
+                    31: ("TV/Media", "Smart TV"), 32: ("TV/Media", "Remote")}
+UPNP_KINDS = {"InternetGatewayDevice": ("Router", "Router / Gateway", 0.9), "WANDevice": ("Router", "Router / Gateway", 0.8),
+              "WLANAccessPointDevice": ("Network", "Access point", 0.85), "ZonePlayer": ("TV/Media", "Smart speaker", 0.95),
+              "MediaRenderer": ("TV/Media", "Media player / TV", 0.6), "MediaServer": ("Server", "Media server", 0.35),
+              "Printer": ("Printer", "Printer", 0.9), "DigitalSecurityCamera": ("Camera", "IP Camera", 0.9),
+              "dial": ("TV/Media", "Smart TV / streaming device", 0.85), "BinaryLight": ("IoT", "Smart light", 0.85),
+              "DimmableLight": ("IoT", "Smart light", 0.85), "HVAC_System": ("IoT", "Climate control", 0.85)}
+# a device's own web page / server / certificate naming the product: (pattern, maker, kind, word)
+WEB_SIGNATURES = [
+    (r"hikvision|app-webs/|dnvrs-webs|dvrdvs-webs", "Hikvision", "Camera", "IP Camera / NVR"),
+    (r"\bdahua\b", "Dahua", "Camera", "IP Camera / NVR"), (r"axis communications|\baxis\b.{0,24}camera", "Axis", "Camera", "IP Camera"),
+    (r"reolink", "Reolink", "Camera", "IP Camera"), (r"\bamcrest\b", "Amcrest", "Camera", "IP Camera"),
+    (r"uniview", "Uniview", "Camera", "IP Camera"), (r"foscam", "Foscam", "Camera", "IP Camera"),
+    (r"synology|diskstation", "Synology", "Server", "NAS"), (r"\bqnap\b", "QNAP", "Server", "NAS"),
+    (r"truenas|freenas", "TrueNAS", "Server", "NAS"), (r"\bunraid\b", "Unraid", "Server", "NAS"),
+    (r"proxmox", "Proxmox", "Server", "Virtualisation host"), (r"vmware esxi", "VMware", "Server", "Virtualisation host"),
+    (r"home assistant", "Home Assistant", "Server", "Smart-home server"), (r"\bplex\b", "Plex", "Server", "Media server"),
+    (r"jellyfin", "Jellyfin", "Server", "Media server"), (r"pi-hole", "Pi-hole", "Server", "DNS filter (Pi-hole)"),
+    (r"nextcloud", "Nextcloud", "Server", "Cloud server"), (r"portainer", "Portainer", "Server", "Container host"),
+    (r"octoprint", "OctoPrint", "IoT", "3D-printer controller"),
+    (r"fritz!box", "AVM FRITZ!", "Network", "FRITZ!Box router"), (r"fritz!repeater", "AVM FRITZ!", "Network", "Repeater"),
+    (r"unifi", "Ubiquiti", "Network", "UniFi device"), (r"routeros|mikrotik", "MikroTik", "Network", "Router"),
+    (r"openwrt|\bluci\b", "OpenWrt", "Network", "Router"), (r"pfsense", "pfSense", "Network", "Firewall"),
+    (r"opnsense", "OPNsense", "Network", "Firewall"), (r"fortigate|fortinet", "Fortinet", "Network", "Firewall"),
+    (r"sonicwall", "SonicWall", "Network", "Firewall"), (r"asuswrt", "ASUS", "Network", "Router"),
+    (r"draytek|vigor\d", "DrayTek", "Network", "Router"),
+    (r"idrac", "Dell", "Server", "Server management (iDRAC)"), (r"integrated lights-out|\bilo \d", "HPE", "Server",
+                                                                    "Server management (iLO)"),
+    (r"jetdirect|hp http server|laserjet|officejet", "HP", "Printer", "Printer"),
+    (r"shelly", "Shelly", "IoT", "Smart relay / plug"), (r"tasmota", "Tasmota", "IoT", "Smart-home device"),
+    (r"esphome", "ESPHome", "IoT", "Smart-home device")]
+RTSP_MAKERS = [(r"hikvision", "Hikvision"), (r"dahua", "Dahua"), (r"axis", "Axis"), (r"reolink", "Reolink"),
+               (r"amcrest", "Amcrest"), (r"uniview|\bunv\b", "Uniview"), (r"foscam", "Foscam"),
+               (r"h264dvr|xmeye|hi35", "Xiongmai"), (r"tp-?link|tapo", "TP-Link"), (r"ubnt|unifi", "Ubiquiti")]
+WIN10_RELEASES = {10240: "1507", 10586: "1511", 14393: "1607", 15063: "1703", 16299: "1709", 17134: "1803",
+                  17763: "1809", 18362: "1903", 18363: "1909", 19041: "2004", 19042: "20H2", 19043: "21H1",
+                  19044: "21H2", 19045: "22H2"}
+WIN11_RELEASES = {22000: "21H2", 22621: "22H2", 22631: "23H2", 26100: "24H2", 26200: "25H2"}
+
+
+def _ident(vendor, model, name, kind, word, source, strength, label="", os_=""):
+    """One self-identification. Empty fields are dropped; kind/word may be "" (it said WHO, not WHAT)."""
+    out = {"vendor": str(vendor or "").strip()[:40], "model": str(model or "").strip()[:60],
+           "name": str(name or "").strip()[:60], "kind": kind or "", "word": word or "", "source": source,
+           "strength": float(strength)}
+    if label:
+        out["label"] = str(label).strip()[:80]
+    if os_:
+        out["os"] = str(os_).strip()[:60]
+    return out
+
+
+def apple_model_name(ident):
+    """'Mac15,3' -> 'MacBook Pro 14" (M3, 2023)'; '' when the identifier isn't in the table."""
+    return APPLE_NAMES.get(str(ident or "").strip(), "")
+
+
+def apple_identity(model_id, source, strength=0.93):
+    """An Apple model identifier (from Bonjour or AirPlay) -> the exact product, its kind and its word."""
+    mid = str(model_id or "").strip()
+    if not _APPLE_ID_RX.match(mid):
+        return None
+    nm = apple_model_name(mid)
+    low = (nm or mid).lower()
+    if low.startswith("macbook"):
+        kind, word = "Laptop", "MacBook"
+    elif re.match(r"imac|mac ?mini|mac ?studio|mac ?pro|macmini", low):
+        kind, word = "Desktop", "Mac"
+    elif low.startswith("mac"):
+        kind, word = "Computer", "Mac"
+    elif low.startswith(("iphone", "ipod")):
+        kind, word = "Phone", "iPhone"
+    elif low.startswith("ipad"):
+        kind, word = "Phone", "iPad"
+    elif low.startswith("appletv") or low.startswith("apple tv"):
+        kind, word = "TV/Media", "Streaming device"
+    elif low.startswith(("audioaccessory", "homepod")):
+        kind, word = "TV/Media", "Smart speaker"
+    elif low.startswith("watch"):
+        kind, word = "Phone", "Apple Watch"
+    else:
+        kind, word = "", ""
+    label = f"Apple {nm} [{mid}]" if nm else f"Apple {word or 'device'} ({mid})"
+    return _ident("Apple", nm or mid, "", kind, word, source, strength, label=label)
+
+
+def mdns_identity(dev):
+    """A self-identification from the device's Bonjour TXT records (Apple model id, Google Cast model and
+    friendly name, HomeKit accessory category, ESPHome / Hue / Sonos / Home Assistant), or None."""
+    txt = {str(k).lower(): str(v) for k, v in (dev.get("mdns_txt") or {}).items()}
+    svc = set(dev.get("mdns_svc") or [])
+    for key in ("rpmd", "model", "am"):
+        got = apple_identity(txt.get(key, ""), "Bonjour (Apple model id)")
+        if got:
+            return got
+    if "_googlecast._tcp" in svc and txt.get("md"):
+        md = txt["md"]
+        low = md.lower()
+        maker = "Google" if re.search(r"google|chromecast|nest", low) else (brand_of(low, "") or "")
+        word = ("Smart display" if "hub" in low else
+                "Smart speaker" if re.search(r"mini|audio|home\b|speaker|nest wifi point", low) else "Chromecast / Google TV")
+        return _ident(maker, md, txt.get("fn", ""), "TV/Media", word, "Google Cast (Bonjour)", 0.93,
+                      label=md if (not maker or md.lower().startswith(maker.lower())) else f"{maker} {md}")
+    if svc & {"_hap._tcp", "_hap._udp"} and txt.get("ci", "").isdigit():
+        kind, word = HOMEKIT_CATEGORY.get(int(txt["ci"]), ("IoT", "Smart-home device"))
+        return _ident("", txt.get("md", ""), "", kind, word, "HomeKit (Bonjour)", 0.9)
+    if "_esphomelib._tcp" in svc:
+        return _ident("ESPHome", txt.get("project_name") or txt.get("board", ""), "", "IoT", "ESPHome device",
+                      "ESPHome (Bonjour)", 0.9)
+    if "_hue._tcp" in svc:
+        return _ident("Philips Hue", "Hue Bridge", "", "IoT", "Smart-home hub", "Philips Hue (Bonjour)", 0.9,
+                      label="Philips Hue Bridge")
+    if "_sonos._tcp" in svc:
+        return _ident("Sonos", "", "", "TV/Media", "Smart speaker", "Sonos (Bonjour)", 0.9)
+    if "_home-assistant._tcp" in svc:
+        return _ident("Home Assistant", "", "", "Server", "Smart-home server", "Home Assistant (Bonjour)", 0.9)
+    if txt.get("vendor", "").lower() == "synology" and txt.get("model"):
+        return _ident("Synology", txt["model"], "", "Server", "NAS", "Synology (Bonjour)", 0.9)
+    return None
+
+
+def web_identity(dev):
+    """The device's own web page title, Server header, login realm or certificate naming the product."""
+    web, tls = dev.get("http") or {}, dev.get("tls") or {}
+    text = " ".join([web.get("title", ""), web.get("server", ""), web.get("realm", ""), tls.get("subject", ""),
+                     tls.get("issuer", "")]).lower()
+    if not text.strip():
+        return None
+    for rx, maker, kind, word in WEB_SIGNATURES:
+        m = re.search(rx, text)
+        if m:
+            return _ident(maker, "", "", kind, word, f"its web interface ('{m.group(0)}')", 0.82)
+    return None
+
+
+def upnp_identity(dev):
+    up = dev.get("upnp") or {}
+    dt = up.get("type", "")
+    if dt in UPNP_KINDS:
+        kind, word, w = UPNP_KINDS[dt]
+        return _ident(up.get("brand", ""), up.get("model", ""), up.get("name", ""), kind, word, f"UPnP ({dt})", w)
+    return None
+
+
+def _http_get(ip, port, path, timeout=1.5, tls=False, limit=131072):
+    """One small read-only GET to a device on this network: (status, {header: value}, body) or None."""
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+    except (OSError, ValueError):
+        return None
+    try:
+        conn.request("GET", path, headers={"User-Agent": "NetScout", "Accept": "*/*"})
+        r = conn.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read(limit)
+    except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
+def _json_body(r):
+    if not r or r[0] != 200:
+        return None
+    try:
+        j = json.loads(r[2].decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return j if isinstance(j, dict) else None
+
+
+def _xml_text(xml, tag):
+    m = re.search(rf"<{tag}>([^<]*)</{tag}>", xml or "")
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def probe_cast(ip):
+    """Google Cast devices (Chromecast, Nest speakers, Google TV, Cast-enabled TVs): eureka_info."""
+    j = _json_body(_http_get(ip, 8008, "/setup/eureka_info?params=name,device_info"))
+    if not j:
+        return None
+    di = j.get("device_info") if isinstance(j.get("device_info"), dict) else {}
+    model, maker = str(di.get("model_name") or ""), str(di.get("manufacturer") or "Google")
+    if not (model or j.get("name")):
+        return None
+    low = model.lower()
+    word = "Smart display" if "hub" in low else "Smart speaker" if re.search(r"mini|audio|home\b|speaker", low) else \
+        "Chromecast / Google TV"
+    return _ident(maker, model, j.get("name", ""), "TV/Media", word, "Google Cast API", 0.97,
+                  label=model if (not maker or low.startswith(maker.lower())) else f"{maker} {model}")
+
+
+def probe_roku(ip):
+    r = _http_get(ip, 8060, "/query/device-info")
+    if not r or r[0] != 200 or b"<device-info" not in r[2]:
+        return None
+    x = r[2].decode("utf-8", "replace")
+    g = (lambda t: _xml_text(x, t))
+    is_tv = g("is-tv") == "true"
+    model = g("friendly-model-name") or g("model-name")
+    vendor = g("vendor-name") or "Roku"
+    sw = g("software-version")
+    label = model if model.lower().startswith(vendor.lower()) else f"{vendor} {model}".strip()
+    return _ident(vendor, model, g("user-device-name") or g("friendly-device-name"), "TV/Media",
+                  "Smart TV" if is_tv else "Streaming device", "Roku API", 0.97, label=label,
+                  os_=f"Roku OS {sw}" if sw else "")
+
+
+def probe_sonos(ip):
+    r = _http_get(ip, 1400, "/xml/device_description.xml")
+    if not r or r[0] != 200:
+        return None
+    x = r[2].decode("utf-8", "replace")
+    model = _xml_text(x, "modelName")
+    if "sonos" not in (model + _xml_text(x, "manufacturer")).lower():
+        return None
+    return _ident("Sonos", model, _xml_text(x, "roomName"), "TV/Media", "Smart speaker", "Sonos API", 0.97,
+                  label=model if model.lower().startswith("sonos") else f"Sonos {model}")
+
+
+def probe_hue(ip):
+    j = _json_body(_http_get(ip, 80, "/api/config"))
+    if not j or not (j.get("bridgeid") or str(j.get("modelid", "")).startswith("BSB")):
+        return None
+    mid = str(j.get("modelid", ""))
+    return _ident("Philips Hue", f"Hue Bridge {mid}".strip(), j.get("name", ""), "IoT", "Smart-home hub",
+                  "Philips Hue API", 0.97, label="Philips Hue Bridge" + (" v2" if mid == "BSB002" else ""),
+                  os_=f"firmware {j['swversion']}" if j.get("swversion") else "")
+
+
+def probe_shelly(ip):
+    j = _json_body(_http_get(ip, 80, "/shelly"))
+    if not j or not (j.get("type") or j.get("model") or j.get("app")):
+        return None
+    model = str(j.get("app") or j.get("type") or j.get("model"))
+    return _ident("Shelly", model, j.get("name") or "", "IoT", "Smart relay / plug", "Shelly API", 0.97,
+                  label=f"Shelly {model}", os_=f"firmware {j.get('ver') or j.get('fw')}" if (j.get("ver") or j.get("fw")) else "")
+
+
+def probe_airplay(ip):
+    """AirPlay receivers describe themselves at /info (a plist): Apple TVs and HomePods give their model id."""
+    r = _http_get(ip, 7000, "/info")
+    if not r or r[0] != 200:
+        return None
+    try:
+        info = plistlib.loads(r[2])
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    model, name = str(info.get("model") or ""), str(info.get("name") or "")
+    got = apple_identity(model, "AirPlay", 0.95)
+    if got:
+        got["name"] = name[:60]
+        return got
+    if not model:
+        return None
+    maker = str(info.get("manufacturer") or "") or brand_of(model.lower(), "")
+    return _ident(maker, model, name, "TV/Media", "AirPlay receiver", "AirPlay", 0.88)
+
+
+def probe_samsung_tv(ip):
+    j = _json_body(_http_get(ip, 8001, "/api/v2/"))
+    d = j.get("device") if j and isinstance(j.get("device"), dict) else None
+    if not d:
+        return None
+    return _ident("Samsung", d.get("modelName", ""), d.get("name") or j.get("name", ""), "TV/Media",
+                  "Smart TV" if "tv" in str(d.get("type", "")).lower() else "Media device", "Samsung TV API", 0.97,
+                  label=f"Samsung {d.get('name') or 'Smart TV'}" + (f" ({d['modelName']})" if d.get("modelName") else ""),
+                  os_=str(d.get("OS") or "Tizen"))
+
+
+def _kasa_xor(data, decrypt=False):
+    """TP-Link Kasa's autokey XOR (key 171) - an obfuscation, not encryption."""
+    key, out = 171, bytearray()
+    for b in data:
+        if decrypt:
+            out.append(key ^ b)
+            key = b
+        else:
+            key ^= b
+            out.append(key)
+    return bytes(out)
+
+
+def probe_kasa(ip):
+    req = json.dumps({"system": {"get_sysinfo": {}}}).encode()
+    try:
+        with socket.create_connection((ip, 9999), timeout=1.5) as s:
+            s.settimeout(1.5)
+            s.sendall(struct.pack(">I", len(req)) + _kasa_xor(req))
+            buf = b""
+            while len(buf) < 4 or len(buf) < 4 + struct.unpack(">I", buf[:4])[0]:
+                chunk = s.recv(4096)
+                if not chunk or len(buf) > 65536:
+                    break
+                buf += chunk
+        si = json.loads(_kasa_xor(buf[4:], decrypt=True).decode("utf-8", "replace"))["system"]["get_sysinfo"]
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
+        return None
+    if not isinstance(si, dict) or not si.get("model"):
+        return None
+    typ = (str(si.get("type") or si.get("mic_type") or "") + " " + str(si.get("dev_name") or "")).lower()
+    word = ("Smart bulb" if "bulb" in typ else "Smart plug" if "plug" in typ else "Smart switch" if "switch" in typ
+            else "Smart-home device")
+    return _ident("TP-Link", f"Kasa {si['model']}", si.get("alias", ""), "IoT", word, "TP-Link Kasa API", 0.97,
+                  label=f"TP-Link Kasa {si['model']}" + (f" ({si['dev_name']})" if si.get("dev_name") else ""),
+                  os_=f"firmware {si['sw_ver'].split()[0]}" if si.get("sw_ver") else "")
+
+
+def parse_ubnt_discovery(data):
+    """Ubiquiti discovery reply (UDP 10001): TLVs -> {"model", "hostname", "firmware", "mac"}."""
+    out = {}
+    if len(data) < 4 or data[0] not in (1, 2):
+        return out
+    i = 4
+    while i + 3 <= len(data):
+        t, n = data[i], struct.unpack(">H", data[i + 1:i + 3])[0]
+        v = data[i + 3:i + 3 + n]
+        i += 3 + n
+        if t in (0x0C, 0x14, 0x15) and v:
+            txt = v.decode("utf-8", "replace")
+            if len(txt) > len(out.get("model", "")):
+                out["model"] = txt
+        elif t == 0x0B and v:
+            out["hostname"] = v.decode("utf-8", "replace")
+        elif t == 0x03 and v:
+            out["firmware"] = v.decode("utf-8", "replace")
+        elif t in (0x01, 0x02) and len(v) >= 6:
+            out.setdefault("mac", ":".join("%02x" % b for b in v[:6]))
+    return out
+
+
+def probe_ubiquiti(ip):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.settimeout(1.2)
+        s.sendto(b"\x01\x00\x00\x00", (ip, 10001))
+        data, addr = s.recvfrom(2048)
+    except OSError:
+        return None
+    finally:
+        s.close()
+    if addr[0] != ip:
+        return None
+    rec = parse_ubnt_discovery(data)
+    if not rec.get("model"):
+        return None
+    m = rec["model"].upper()
+    word = ("Gateway" if re.match(r"UDM|UXG|USG|UCG|UDR|ER-", m) else "Switch" if re.match(r"USW|US-|ES-", m) else
+            "Access point" if re.match(r"U\d|UAP|U6|U7|UAL|NANO|LBE|LOCO", m) else "UniFi device")
+    return _ident("Ubiquiti", rec["model"], rec.get("hostname", ""), "Network", word, "Ubiquiti discovery", 0.96,
+                  label=f"Ubiquiti {rec['model']} ({word.lower()})",
+                  os_=f"firmware {rec['firmware'].split('.v')[-1][:30]}" if rec.get("firmware") else "")
+
+
+def probe_rtsp(ip, port=554):
+    """RTSP OPTIONS - the capability question every video player asks first. No stream is requested; the
+    reply's Server header usually names the camera maker."""
+    try:
+        with socket.create_connection((ip, port), timeout=1.5) as s:
+            s.settimeout(1.5)
+            s.sendall(f"OPTIONS rtsp://{ip}:{port}/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: NetScout\r\n\r\n".encode())
+            data = s.recv(4096).decode("latin-1", "replace")
+    except OSError:
+        return None
+    if not data.startswith("RTSP/1."):
+        return None
+    m = re.search(r"(?im)^server:\s*(.+?)\s*$", data)
+    server = m.group(1)[:60] if m else ""
+    maker = next((mk for rx, mk in RTSP_MAKERS if re.search(rx, server.lower())), "")
+    soft = bool(re.search(r"(?i)gstreamer|live555|mediamtx|rtsp-simple|wowza|vlc", server))
+    got = _ident(maker, "", "", "" if soft else "Camera", "" if soft else "IP Camera / NVR",
+                 f"its video service (RTSP{': ' + server if server else ''})", 0.78 if maker else 0.6)
+    got["rtsp_server"] = server
+    return got
+
+
+# ---- Windows: the exact version, read the way Windows' own network browser does --------------------------
+def _der(tag, content):
+    n = len(content)
+    ln = bytes([n]) if n < 0x80 else (b"\x81" + bytes([n]) if n < 0x100 else b"\x82" + struct.pack(">H", n))
+    return bytes([tag]) + ln + content
+
+
+def ntlm_negotiate():
+    """An NTLMSSP NEGOTIATE message asking for the server's version and names (no credentials in it)."""
+    flags = 0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000 | 0x00800000 | 0x02000000 | \
+        0x20000000 | 0x80000000
+    return (b"NTLMSSP\x00" + struct.pack("<II", 1, flags) + struct.pack("<HHI", 0, 0, 0) * 2 +
+            struct.pack("<BBH3xB", 10, 0, 19041, 15))
+
+
+def spnego_wrap(token):
+    ntlm_oid = bytes.fromhex("060a2b06010401823702020a")
+    init = _der(0x30, _der(0xA0, _der(0x30, ntlm_oid)) + _der(0xA2, _der(0x04, token)))
+    return _der(0x60, bytes.fromhex("06062b0601050502") + _der(0xA0, init))
+
+
+def _smb2(cmd, msg_id, body):
+    hdr = struct.pack("<4sHHIHHIIQIIQ16s", b"\xfeSMB", 64, 0, 0, cmd, 31, 0, 0, msg_id, 0, 0, 0, b"\x00" * 16)
+    pkt = hdr + body
+    return struct.pack(">I", len(pkt)) + pkt          # NetBIOS session header: 0x00 + 24-bit length
+
+
+def _smb_recv(s):
+    head = b""
+    while len(head) < 4:
+        c = s.recv(4 - len(head))
+        if not c:
+            raise OSError("closed")
+        head += c
+    n = struct.unpack(">I", head)[0] & 0xFFFFFF
+    buf = b""
+    while len(buf) < min(n, 65536):
+        c = s.recv(min(n, 65536) - len(buf))
+        if not c:
+            break
+        buf += c
+    return buf
+
+
+def parse_ntlm_challenge(blob):
+    """NTLMSSP CHALLENGE -> {"version": (major, minor, build), "nb_computer", "nb_domain", "dns_computer",
+    "dns_domain", "dns_tree"} - whatever the server included. {} if there is none."""
+    i = blob.find(b"NTLMSSP\x00\x02\x00\x00\x00")
+    if i < 0:
+        return {}
+    m = blob[i:]
+    out = {}
+    try:
+        flags = struct.unpack_from("<I", m, 20)[0]
+        if flags & 0x02000000 and len(m) >= 56:
+            major, minor, build = struct.unpack_from("<BBH", m, 48)
+            out["version"] = (major, minor, build)
+        ti_len, _mx, ti_off = struct.unpack_from("<HHI", m, 40)
+        ti = m[ti_off:ti_off + ti_len]
+        j = 0
+        names = {1: "nb_computer", 2: "nb_domain", 3: "dns_computer", 4: "dns_domain", 5: "dns_tree"}
+        while j + 4 <= len(ti):
+            av, ln = struct.unpack_from("<HH", ti, j)
+            if av == 0:
+                break
+            if av in names:
+                out[names[av]] = ti[j + 4:j + 4 + ln].decode("utf-16-le", "replace")
+            j += 4 + ln
+    except struct.error:
+        pass
+    return out
+
+
+def windows_version_name(version):
+    """(major, minor, build) -> (name, end-of-support note or ''). Build 0 = Samba, not Windows."""
+    major, minor, build = version
+    if build == 0:
+        return "Samba (Linux / NAS file server)", ""
+    if (major, minor) == (10, 0):
+        if build == 20348:
+            return "Windows Server 2022", ""
+        if build >= 22000:
+            rel = WIN11_RELEASES.get(build, "")
+            return (f"Windows 11 {rel}".strip() + (" / Server 2025" if build == 26100 else "") + f" (build {build})"), ""
+        if build == 14393:
+            return "Windows 10 1607 / Server 2016 (build 14393)", ""
+        if build == 17763:
+            return "Windows 10 1809 / Server 2019 (build 17763)", ""
+        rel = WIN10_RELEASES.get(build, "")
+        return (f"Windows 10 {rel}".strip() + f" (build {build})",
+                "Windows 10 reached end of support on 14 Oct 2025 - no more security updates unless the PC is "
+                "enrolled in Extended Security Updates; upgrade it to Windows 11")
+    old = {(6, 3): "Windows 8.1 / Server 2012 R2", (6, 2): "Windows 8 / Server 2012", (6, 1): "Windows 7 / Server 2008 R2",
+           (6, 0): "Windows Vista / Server 2008", (5, 2): "Windows XP x64 / Server 2003", (5, 1): "Windows XP"}
+    if (major, minor) in old:
+        return (f"{old[(major, minor)]} (build {build})",
+                f"{old[(major, minor)]} no longer receives security updates - replace or isolate this machine")
+    return f"Windows {major}.{minor} (build {build})", ""
+
+
+SMB2_DIALECTS = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1", 0x02FF: "2.x"}
+
+
+def smb2_negotiate_request():
+    """A complete SMB2 NEGOTIATE (no NetBIOS header) offering 2.0.2 to 3.1.1, with the pre-auth integrity and
+    encryption contexts 3.1.1 requires - so a modern server answers with the dialect it really prefers.
+    (5.0: shared by probe_smb and netscout_intel.svcprobe.)"""
+    dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]
+    ctx_off = (64 + 36 + 2 * len(dialects) + 7) // 8 * 8
+    preauth = struct.pack("<HHH", 1, 32, 0x0001) + os.urandom(32)
+    ctx1 = struct.pack("<HHI", 1, len(preauth), 0) + preauth
+    ctx1 += b"\0" * ((8 - len(ctx1) % 8) % 8)
+    enc = struct.pack("<HHH", 2, 0x0002, 0x0001)
+    ctx2 = struct.pack("<HHI", 2, len(enc), 0) + enc
+    hdr = struct.pack("<4sHHIHHIIQIIQ16s", b"\xfeSMB", 64, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, b"\0" * 16)
+    body = struct.pack("<HHHHI16sIHH", 36, len(dialects), 1, 0, 0, uuid.uuid4().bytes, ctx_off, 2, 0)
+    msg = hdr + body + b"".join(struct.pack("<H", d) for d in dialects)
+    return msg + b"\0" * (ctx_off - len(msg)) + ctx1 + ctx2
+
+
+def parse_smb2_negotiate(p):
+    """SMB2 NEGOTIATE response (no NetBIOS header) -> {"dialect", "signing_required", "guid", "server_time"},
+    {"status": "0x..."} for an error answer, None if it is not SMB2."""
+    if len(p) < 128 or p[:4] != b"\xfeSMB":
+        return None
+    status, cmd = struct.unpack("<IH", p[8:14])
+    if cmd != 0 or status != 0:
+        return {"status": f"0x{status:08x}"}
+    _ss, secmode, dialect, _n, guid = struct.unpack("<HHHH16s", p[64:88])
+    systime = struct.unpack("<Q", p[104:112])[0]
+    when = ""
+    if systime:
+        try:
+            when = (datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=systime // 10)).isoformat(
+                timespec="seconds")
+        except (OverflowError, ValueError):
+            pass
+    return {"dialect": SMB2_DIALECTS.get(dialect, f"0x{dialect:04x}"), "signing_required": bool(secmode & 2),
+            "guid": guid.hex(), "server_time": when}
+
+
+def smb2_session_setup_request(msg_id=1):
+    """SESSION_SETUP carrying only an NTLM NEGOTIATE (type 1) - the server answers with its challenge, which
+    holds its version and names. No credentials exist in it; nobody logs in."""
+    tok = spnego_wrap(ntlm_negotiate())
+    body = struct.pack("<HBBIIHHQ", 25, 0, 1, 0, 0, 64 + 24, len(tok), 0) + tok
+    hdr = struct.pack("<4sHHIHHIIQIIQ16s", b"\xfeSMB", 64, 0, 0, 1, 31, 0, 0, msg_id, 0, 0, 0, b"\0" * 16)
+    return hdr + body
+
+
+def probe_smb(ip, timeout=2.0):
+    """Windows version + computer and domain names from the SMB2 handshake - the NEGOTIATE and the first
+    half of a session setup, which every Windows PC answers before anyone logs in. No password is sent and
+    the connection is closed before any login is attempted. {} when it isn't an SMB server."""
+    try:
+        with socket.create_connection((ip, 445), timeout=timeout) as s:
+            s.settimeout(timeout)
+            neg = smb2_negotiate_request()
+            s.sendall(struct.pack(">I", len(neg)) + neg)
+            r1 = _smb_recv(s)
+            if r1[:4] != b"\xfeSMB":
+                return {}
+            ss = smb2_session_setup_request()
+            s.sendall(struct.pack(">I", len(ss)) + ss)
+            r2 = _smb_recv(s)
+    except OSError:
+        return {}
+    info = parse_ntlm_challenge(r2)
+    if not info:
+        return {}
+    neg_info = parse_smb2_negotiate(r1) or {}
+    if neg_info.get("dialect"):
+        info["dialect"], info["signing_required"] = neg_info["dialect"], neg_info["signing_required"]
+    if info.get("version"):
+        info["os"], info["eol"] = windows_version_name(info["version"])
+    return info
+
+
+DEVICE_PROBES = (("cast", probe_cast), ("roku", probe_roku), ("sonos", probe_sonos), ("hue", probe_hue),
+                 ("shelly", probe_shelly), ("airplay", probe_airplay), ("samsung", probe_samsung_tv),
+                 ("kasa", probe_kasa), ("ubiquiti", probe_ubiquiti), ("rtsp", probe_rtsp), ("smb", probe_smb))
+
+
+def device_probes_for(dev):
+    """Which of the read-only device APIs to ask this device - only the ones its ports / services / maker
+    say it speaks, so nothing is sent to a device that wouldn't understand it."""
+    ports = set(dev.get("ports") or [])
+    svc = set(dev.get("mdns_svc") or [])
+    blob = " ".join([dev.get("vendor", ""), dev.get("hostname", ""), dev.get("netbios", ""), dev.get("mdns", ""),
+                     " ".join(dev.get("mdns_names") or [])]).lower()
+    want = set()
+    if ports & {8008, 8009} or "_googlecast._tcp" in svc:
+        want.add("cast")
+    if 8060 in ports:
+        want.add("roku")
+    if 1400 in ports or "_sonos._tcp" in svc:
+        want.add("sonos")
+    if 80 in ports and ("_hue._tcp" in svc or re.search(r"signify|philips lighting|\bhue\b", blob)):
+        want.add("hue")
+    if 80 in ports and ("_shelly._tcp" in svc or re.search(r"shelly|allterco", blob)):
+        want.add("shelly")
+    if 7000 in ports and (svc & {"_airplay._tcp", "_raop._tcp"} or "apple" in blob):
+        want.add("airplay")
+    if 8001 in ports:
+        want.add("samsung")
+    if 9999 in ports:
+        want.add("kasa")
+    if "ubiquiti" in blob or "ubnt" in blob:
+        want.add("ubiquiti")
+    if ports & {554}:
+        want.add("rtsp")
+    if 445 in ports:
+        want.add("smb")
+    return [(name, fn) for name, fn in DEVICE_PROBES if name in want]
 
 
 # ------------------------------------------------------------ active ARP discovery (Linux, root)
@@ -1690,7 +3222,7 @@ def _iface_for_ip(ip):
     return name, (_ifaces_linux().get(name) or {}).get("mac", "")
 
 
-def arp_sweep(net, me_ip, cancel=None, wait=2.0):
+def arp_sweep(net, me_ip, cancel=None, wait=2.0, conflicts=None):
     """Actively ARP every address in `net` and return {ip: mac} for everything that answers - including
     devices that are silent to ping and to every other probe. Linux + root only; on any other platform,
     missing privilege, or error it returns {} and never raises, so discovery degrades gracefully."""
@@ -1734,7 +3266,11 @@ def arp_sweep(net, me_ip, cancel=None, wait=2.0):
                 except ValueError:
                     ok = False
                 if ok:
-                    found[r[0]] = norm_mac(r[1])
+                    mac_r = norm_mac(r[1])
+                    if conflicts is not None and r[0] in found and found[r[0]] != mac_r:
+                        # two different machines answered for ONE address: an IP conflict
+                        conflicts.setdefault(r[0], {found[r[0]]}).add(mac_r)
+                    found[r[0]] = mac_r
         finally:
             s.close()
     except (PermissionError, OSError, ValueError, AttributeError):
@@ -1742,7 +3278,1084 @@ def arp_sweep(net, me_ip, cancel=None, wait=2.0):
     return found
 
 
+def _poke_addr(ip, port=9):
+    """Send ONE tiny UDP datagram at `ip` so this machine's OS resolves its hardware address by ARP. The
+    datagram needs no reply - its only job is to make the kernel ask "who has ip?" on the wire. Port 9 is
+    the discard port; any error (an unreachable address just means the ARP went unanswered) is ignored."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setblocking(False)
+            s.sendto(b"\x00", (ip, port))
+        except OSError:
+            pass
+        finally:
+            s.close()
+    except OSError:
+        pass
+
+
+def neighbor_poke(net, me_ip, skip=(), cancel=None, wait=1.3, rounds=1):
+    """Active neighbour discovery for your OWN subnet - no admin rights, on EVERY operating system (the raw
+    ARP sweep above is Linux + root only). To send a device anything, the OS must first resolve its MAC by
+    ARP ("who has 192.168.1.42?"), and every device on the segment answers that - even one that drops ping,
+    announces no mDNS / WS-Discovery and runs no service we probe (a phone or laptop in "private" / "stealth"
+    mode, randomised MAC and all). So we send one harmless UDP datagram to each still-unseen address to make
+    the OS ask, wait for the replies to land in its neighbour cache, then read the cache and keep every
+    address that now has a real hardware address.
+
+    Benign, not a spoof: every packet is an ordinary outbound datagram carrying THIS machine's own address;
+    we never forge an ARP reply and never claim another device's address. Returns {ip: mac} for the newly
+    resolved ones; {} (never raises) if there is no subnet, nothing to poke, or the cache can't be read."""
+    if not me_ip:
+        return {}
+    try:
+        skip = {str(x) for x in skip}
+        bcast = str(net.broadcast_address)
+        targets = [str(h) for h in net.hosts() if str(h) != me_ip and str(h) != bcast and str(h) not in skip]
+    except (ValueError, AttributeError):
+        return {}
+    if not targets or (cancel is not None and cancel.is_set()):
+        return {}
+    tset = set(targets)
+    width = min(256, max(8, len(targets)))
+    for _ in range(max(1, rounds)):
+        if cancel is not None and cancel.is_set():
+            break
+        try:
+            with cf.ThreadPoolExecutor(width) as ex:
+                list(ex.map(_poke_addr, targets))
+        except Exception:
+            for t in targets:                       # a thread-pool that won't start: poke in series instead
+                if cancel is not None and cancel.is_set():
+                    break
+                _poke_addr(t)
+        end = time.monotonic() + wait               # give the OS time to hear the ARP replies and fill its cache
+        while time.monotonic() < end:
+            if cancel is not None and cancel.is_set():
+                break
+            time.sleep(0.2)
+    found = {}
+    try:
+        table = arp_table()
+    except Exception:
+        return {}
+    for ip, mac in table.items():
+        if ip not in tset or not mac:
+            continue
+        m = norm_mac(mac)
+        if m in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+            continue                                # an unresolved / broadcast entry is not a real neighbour
+        try:
+            if not ipaddress.ip_address(ip).is_multicast:
+                found[ip] = m
+        except ValueError:
+            pass
+    return found
+
+
+# ===================================================================== native discovery engine
+# The scan core since v1.6.0. The old sweep started one `ping` PROCESS per address (254 process launches
+# for a /24, with the round-trip time scraped from localized text), gave every port probe its own blocking
+# thread, and resolved names with one blocking gethostbyaddr() per device. Each job is now done the way
+# the OS does it itself, with every packet of a phase in flight at once:
+#   * ICMP echo straight from the OS: IcmpSendEcho on Windows (the call ping.exe uses - no admin rights),
+#     an unprivileged ICMP socket on macOS and most Linux systems, a raw socket as root. Timing comes from
+#     a high-resolution clock and the TTL from the reply packet itself - nothing is parsed from text.
+#   * the neighbour (ARP) table through the OS API (Windows GetIpNetTable, Linux /proc/net/arp). ARP can't
+#     be firewalled, so on your own subnet it is the final word on who is there.
+#   * TCP probes as non-blocking connects on one selector: hundreds in flight from a single thread, each
+#     with its exact deadline; a closed port's instant reset tells "there, but closed" from "nobody".
+#   * names in three parallel bursts - reverse DNS sent straight to your DNS servers, NetBIOS node status
+#     and mDNS reverse lookups - one socket each, every answer collected in a single wait.
+# Each native path tests itself once and falls back to the previous method wherever the OS says no, so
+# nothing that worked before can stop working. If ping_rtt / probe / hostname_of / arp_table / run are
+# replaced at run time (the test-suite does, an app embedding the engine may), the replacement is used.
+NATIVE_ICMP_ENV = "NETSCOUT_ICMP"           # set to "cmd" to force the ping-command path
+_ICMP_MAGIC = b"NSv16"
+_ICMP_STATE = {"method": None}
+_WIN_ICMP = {}
+_LINUX_IP_RECVTTL, _LINUX_IP_RECVERR, _LINUX_IP_MTU_DISCOVER, _LINUX_IP_PMTUDISC_DO = 12, 11, 10, 2
+_MAC_IP_RECVTTL, _MAC_IP_DONTFRAG = 24, 28
+_WIN_IP_STATUS = {0: "ok", 11002: "network unreachable", 11003: "host unreachable",
+                  11004: "protocol unreachable", 11005: "port unreachable", 11006: "no resources",
+                  11009: "packet too big", 11010: "timeout", 11011: "bad request", 11012: "bad route",
+                  11013: "ttl expired", 11014: "ttl expired (reassembly)", 11015: "parameter problem",
+                  11018: "bad destination", 11050: "general failure"}
+_TCP_REFUSED = {errno.ECONNREFUSED, errno.ECONNRESET, 10061, 10054}
+_TCP_PENDING = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN, errno.EALREADY, 10035, 10036, 10037}
+_TCP_STATE = {"limit": None}
+SCAN_STATS = {}                             # timings + methods of the last scan() - see scan_summary()
+
+_NATIVE_HOOKS = {"ping_rtt": ping_rtt, "probe": probe, "hostname_of": hostname_of, "arp_table": arp_table,
+                 "run": run, "fingerprint": fingerprint, "is_alive": is_alive, "ping_probe": ping_probe}
+
+
+def _overridden(name):
+    """True when a module-level probe was replaced at run time; the native fast path then steps aside."""
+    return globals().get(name) is not _NATIVE_HOOKS.get(name)
+
+
+# ---------------------------------------------------------------- ICMP
+def _icmp_checksum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return (~s) & 0xFFFF
+
+
+def _icmp_packet(ident, seq, payload):
+    """An ICMP echo request (type 8) with a correct checksum."""
+    hdr = struct.pack("!BBHHH", 8, 0, 0, ident & 0xFFFF, seq & 0xFFFF)
+    return struct.pack("!BBHHH", 8, 0, _icmp_checksum(hdr + payload), ident & 0xFFFF, seq & 0xFFFF) + payload
+
+
+def _icmp_payload(size, token=b"", seq=0):
+    """`size` bytes of echo data starting with NetScout's marker, so our replies are recognised among any
+    other ICMP traffic on the machine."""
+    head = _ICMP_MAGIC + token + struct.pack("!H", seq & 0xFFFF)
+    body = head + bytes(range(32, 127)) * (size // 95 + 1)
+    return body[:max(size, len(head))]
+
+
+def _icmp_parse(data, ttl=None):
+    """(type, code, ident, seq, payload, ttl) from what an ICMP socket returned - with or without the IPv4
+    header in front (raw sockets and macOS keep it and it carries the TTL; Linux datagram sockets strip it).
+    None for anything too short to be ICMP."""
+    if len(data) >= 20 and data[0] >> 4 == 4:
+        ihl = (data[0] & 0x0F) * 4
+        ttl = data[8]
+        data = data[ihl:]
+    if len(data) < 8:
+        return None
+    typ, code, _ck, ident, seq = struct.unpack("!BBHHH", data[:8])
+    return typ, code, ident, seq, data[8:], ttl
+
+
+def _icmp_quoted(payload):
+    """(ident, seq, dest_ip) of OUR echo request quoted inside an ICMP error (time exceeded, unreachable,
+    fragmentation needed): the original IPv4 header + the first 8 bytes of the original ICMP message.
+    `payload` is what _icmp_parse returns after the error's own 8-byte header."""
+    if len(payload) < 20 + 8:
+        return None
+    inner = payload
+    ihl = (inner[0] & 0x0F) * 4
+    if inner[0] >> 4 != 4 or len(inner) < ihl + 8 or inner[9] != 1:
+        return None
+    t, _c, _ck, ident, seq = struct.unpack("!BBHHH", inner[ihl:ihl + 8])
+    if t != 8:
+        return None
+    return ident, seq, socket.inet_ntoa(inner[16:20])
+
+
+def _win_icmp_structs():
+    """The two iphlpapi structures, laid out exactly as on 64-bit Windows with fixed-width fields (Windows'
+    ULONG is 32-bit everywhere), so their layout is checked by the tests on any OS."""
+    import ctypes
+
+    class IP_OPTION_INFORMATION(ctypes.Structure):
+        _fields_ = [("Ttl", ctypes.c_uint8), ("Tos", ctypes.c_uint8), ("Flags", ctypes.c_uint8),
+                    ("OptionsSize", ctypes.c_uint8), ("OptionsData", ctypes.c_void_p)]
+
+    class ICMP_ECHO_REPLY(ctypes.Structure):
+        _fields_ = [("Address", ctypes.c_uint32), ("Status", ctypes.c_uint32), ("RoundTripTime", ctypes.c_uint32),
+                    ("DataSize", ctypes.c_uint16), ("Reserved", ctypes.c_uint16), ("Data", ctypes.c_void_p),
+                    ("Options", IP_OPTION_INFORMATION)]
+
+    return IP_OPTION_INFORMATION, ICMP_ECHO_REPLY
+
+
+def _win_icmp_api():
+    """ctypes bindings for iphlpapi's ICMP API (IcmpCreateFile / IcmpSendEcho / IcmpCloseHandle) - the calls
+    Windows' own ping.exe makes, open to every user without admin rights. Raises where unavailable."""
+    if _WIN_ICMP:
+        return _WIN_ICMP
+    import ctypes
+    IP_OPTION_INFORMATION, ICMP_ECHO_REPLY = _win_icmp_structs()
+    lib = getattr(ctypes, "WinDLL")("iphlpapi.dll", use_last_error=True)
+    lib.IcmpCreateFile.argtypes = []
+    lib.IcmpCreateFile.restype = ctypes.c_void_p
+    lib.IcmpCloseHandle.argtypes = [ctypes.c_void_p]
+    lib.IcmpCloseHandle.restype = ctypes.c_int
+    lib.IcmpSendEcho.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint16,
+                                 ctypes.POINTER(IP_OPTION_INFORMATION), ctypes.c_void_p, ctypes.c_uint32,
+                                 ctypes.c_uint32]
+    lib.IcmpSendEcho.restype = ctypes.c_uint32
+    h = lib.IcmpCreateFile()
+    if not h or h == ctypes.c_void_p(-1).value:
+        raise OSError("IcmpCreateFile failed")
+    lib.IcmpCloseHandle(h)
+    _WIN_ICMP.update(ctypes=ctypes, lib=lib, OPT=IP_OPTION_INFORMATION, REPLY=ICMP_ECHO_REPLY)
+    return _WIN_ICMP
+
+
+def icmp_method():
+    """The ICMP path this machine allows, decided once per run: 'win' (IcmpSendEcho - any user), 'dgram' (an
+    unprivileged ICMP socket - macOS, most Linux distributions), 'raw' (root) or 'cmd' (the ping command).
+    NETSCOUT_ICMP=cmd in the environment forces the command path."""
+    m = _ICMP_STATE.get("method")
+    if m:
+        return m
+    m = "cmd"
+    if os.environ.get(NATIVE_ICMP_ENV, "").strip().lower() not in ("cmd", "command", "off", "0", "no"):
+        if OS == "Windows":
+            try:
+                _win_icmp_api()
+                m = "win"
+            except Exception:
+                pass
+        else:
+            for kind, stype in (("dgram", socket.SOCK_DGRAM), ("raw", socket.SOCK_RAW)):
+                try:
+                    socket.socket(socket.AF_INET, stype, socket.IPPROTO_ICMP).close()
+                    m = kind
+                    break
+                except OSError:
+                    continue
+    _ICMP_STATE["method"] = m
+    return m
+
+
+ICMP_METHOD_NAMES = {"win": "native ICMP (Windows API)", "dgram": "native ICMP", "raw": "native ICMP (raw)",
+                     "cmd": "ping command"}
+
+
+def _win_echo(ip, timeout, ttl=None, df=False, size=32):
+    api = _win_icmp_api()
+    ctypes, lib, REPLY = api["ctypes"], api["lib"], api["REPLY"]
+    payload = _icmp_payload(size)
+    req = ctypes.create_string_buffer(payload, len(payload))
+    rsize = ctypes.sizeof(REPLY) + len(payload) + 64
+    buf = ctypes.create_string_buffer(rsize)
+    opt = api["OPT"]()
+    opt.Ttl = max(1, min(255, int(ttl or 128)))
+    opt.Flags = 0x02 if df else 0            # IP_FLAG_DF
+    h = lib.IcmpCreateFile()
+    if not h or h == ctypes.c_void_p(-1).value:
+        return {"ok": False, "status": "error", "error": "IcmpCreateFile failed"}
+    try:
+        addr = struct.unpack("<I", socket.inet_aton(ip))[0]
+        t0 = time.perf_counter()
+        n = lib.IcmpSendEcho(h, addr, req, len(payload), ctypes.byref(opt), buf, rsize,
+                             max(1, int(timeout * 1000)))
+        ms = (time.perf_counter() - t0) * 1000.0
+        if not n:
+            code = ctypes.get_last_error()
+            out = {"ok": False, "status": _WIN_IP_STATUS.get(code, f"error {code}"), "code": code}
+            if code >= 11000 and code != 11010:
+                # an ICMP error (TTL expired on the way, unreachable, too big): Windows may report it as "0
+                # replies" yet still fill in the reply with the address of the router that sent it - read it
+                try:
+                    rep = REPLY.from_buffer_copy(buf.raw[:ctypes.sizeof(REPLY)])
+                    if rep.Address:
+                        out["from"] = socket.inet_ntoa(struct.pack("<I", rep.Address))
+                        out["rtt_ms"] = round(ms, 3)
+                        if rep.Status in _WIN_IP_STATUS and rep.Status != 0:
+                            out["status"], out["code"] = _WIN_IP_STATUS[rep.Status], rep.Status
+                except Exception:
+                    pass
+            return out
+        rep = REPLY.from_buffer_copy(buf.raw[:ctypes.sizeof(REPLY)])
+        frm = socket.inet_ntoa(struct.pack("<I", rep.Address))
+        ok = rep.Status == 0
+        return {"ok": ok, "status": _WIN_IP_STATUS.get(rep.Status, f"error {rep.Status}"), "code": rep.Status,
+                "from": frm, "ttl": int(rep.Options.Ttl) or None,
+                "rtt_ms": round(ms if ok else max(ms, float(rep.RoundTripTime)), 3)}
+    finally:
+        lib.IcmpCloseHandle(h)
+
+
+def _icmp_socket(kind):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if kind == "dgram" else socket.SOCK_RAW,
+                      socket.IPPROTO_ICMP)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    except OSError:
+        pass
+    recv_ttl = False
+    if kind == "dgram":
+        opt = _LINUX_IP_RECVTTL if OS == "Linux" else _MAC_IP_RECVTTL if OS == "Darwin" else None
+        if opt is not None:
+            try:
+                s.setsockopt(socket.IPPROTO_IP, opt, 1)
+                recv_ttl = True
+            except OSError:
+                pass
+    return s, recv_ttl
+
+
+def _icmp_recv(s, recv_ttl):
+    """One datagram from an ICMP socket: (data, src_ip, ttl_from_ancillary_data or None)."""
+    if recv_ttl and hasattr(s, "recvmsg"):
+        data, anc, _flags, addr = s.recvmsg(65535, socket.CMSG_SPACE(4))
+        ttl = None
+        for level, ctype, cdata in anc:
+            if level == socket.IPPROTO_IP and ctype in (socket.IP_TTL, _LINUX_IP_RECVTTL, _MAC_IP_RECVTTL) and cdata:
+                ttl = int.from_bytes(cdata[:4], sys.byteorder) if len(cdata) >= 4 else cdata[0]
+        return data, addr[0], ttl
+    data, addr = s.recvfrom(65535)
+    return data, addr[0], None
+
+
+def _sock_sweep(hosts, timeouts, kind, cancel=None):
+    """One ICMP socket for the whole sweep: every request sent in a burst (replies drained between sends so
+    nothing waits in the queue and skews the timing), then one wait for all of them; a second round goes
+    only to the addresses that stayed silent."""
+    out = {}
+    s, recv_ttl = _icmp_socket(kind)
+    token = os.urandom(4)
+    ident = random.getrandbits(16)
+    seq_ip, sent = {}, {}
+    seq = random.getrandbits(16)
+    sel = selectors.DefaultSelector()
+    try:
+        s.setblocking(False)
+        sel.register(s, selectors.EVENT_READ)
+
+        def drain():
+            while True:
+                try:
+                    data, src, ttl = _icmp_recv(s, recv_ttl)
+                except (BlockingIOError, InterruptedError):
+                    return
+                except OSError:
+                    return
+                t = time.perf_counter()
+                p = _icmp_parse(data, ttl)
+                if not p or p[0] != 0 or not p[4].startswith(_ICMP_MAGIC + token):
+                    continue
+                if kind == "raw" and p[2] != ident:          # a raw socket sees every process's replies
+                    continue
+                ip = seq_ip.get(p[3])
+                if ip and ip == src and ip not in out and ip in sent:
+                    out[ip] = (round((t - sent[ip]) * 1000.0, 3), p[5])
+
+        pending = list(dict.fromkeys(hosts))
+        for wait in timeouts:
+            if not pending or (cancel is not None and cancel.is_set()):
+                break
+            for ip in pending:
+                seq = (seq + 1) & 0xFFFF
+                seq_ip[seq] = ip
+                pkt = _icmp_packet(ident, seq, _icmp_payload(32, token, seq))
+                for _attempt in range(3):
+                    try:
+                        s.sendto(pkt, (ip, 0))
+                        sent[ip] = time.perf_counter()
+                        break
+                    except (BlockingIOError, InterruptedError):
+                        drain()
+                        time.sleep(0.002)
+                    except OSError:
+                        break                                # no route / not permitted for this one
+                drain()
+            deadline = time.perf_counter() + wait
+            while True:
+                left = deadline - time.perf_counter()
+                if left <= 0 or all(ip in out for ip in pending) or (cancel is not None and cancel.is_set()):
+                    break
+                if sel.select(min(left, 0.05)):
+                    drain()
+            pending = [ip for ip in pending if ip not in out]
+    finally:
+        sel.close()
+        s.close()
+    return out
+
+
+def _win_sweep(hosts, timeouts, cancel=None):
+    out = {}
+    pending = list(dict.fromkeys(hosts))
+    for wait in timeouts:
+        if not pending or (cancel is not None and cancel.is_set()):
+            break
+        with cf.ThreadPoolExecutor(_workers(len(pending))) as ex:
+            res = list(ex.map(lambda ip: None if (cancel is not None and cancel.is_set()) else _win_echo(ip, wait),
+                              pending))
+        for ip, r in zip(pending, res):
+            if r and r.get("ok") and r.get("from") == ip:
+                out[ip] = (r["rtt_ms"], r.get("ttl"))
+        pending = [ip for ip in pending if ip not in out]
+    return out
+
+
+def icmp_sweep(hosts, timeouts=(0.45, 0.6), cancel=None, method=None):
+    """Ping many addresses at once: {ip: (rtt_ms, ttl)} for every address that answered. The first round
+    goes to all, each later round (one per extra timeout) only to the silent ones, so one dropped packet
+    never hides a device. Native where the OS allows it (see icmp_method), the ping command otherwise."""
+    hosts = list(dict.fromkeys(hosts))
+    if not hosts:
+        return {}
+    method = method or icmp_method()
+    try:
+        if method == "win":
+            return _win_sweep(hosts, timeouts, cancel)
+        if method in ("dgram", "raw"):
+            return _sock_sweep(hosts, timeouts, method, cancel)
+    except Exception:
+        pass                                   # a native path that fails mid-way: the command path below
+    out = {}
+    pending = hosts
+    for wait in timeouts:
+        if not pending or (cancel is not None and cancel.is_set()):
+            break
+        pinger = ping_rtt if _overridden("ping_rtt") else _ping_cmd
+        with cf.ThreadPoolExecutor(_workers(len(pending))) as ex:
+            res = list(ex.map(lambda h: (False, None, None) if (cancel is not None and cancel.is_set())
+                              else pinger(h, int(wait * 1000)), pending))
+        for h, (ok, ttl, ms) in zip(pending, res):
+            if ok:
+                out[h] = (ms, ttl)
+        pending = [h for h in pending if h not in out]
+    return out
+
+
+def _sock_echo(ip, timeout, ttl=None, df=False, size=32, kind="raw"):
+    """One echo from an ICMP socket, with optional TTL / don't-fragment. Also reports the ICMP errors a
+    router sends back (time exceeded, unreachable, fragmentation needed) with the router's address -
+    straight from the packet on a raw socket, from the kernel's error queue on a Linux datagram socket."""
+    s, recv_ttl = _icmp_socket(kind)
+    sel = selectors.DefaultSelector()
+    token = os.urandom(4)
+    ident, seq = random.getrandbits(16), random.getrandbits(16)
+    try:
+        if ttl:
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, int(ttl))
+        errq = False
+        if OS == "Linux":
+            if kind == "dgram":
+                try:
+                    s.setsockopt(socket.IPPROTO_IP, _LINUX_IP_RECVERR, 1)
+                    errq = True
+                except OSError:
+                    pass
+            if df:
+                s.setsockopt(socket.IPPROTO_IP, _LINUX_IP_MTU_DISCOVER, _LINUX_IP_PMTUDISC_DO)
+        elif df and OS == "Darwin":
+            s.setsockopt(socket.IPPROTO_IP, _MAC_IP_DONTFRAG, 1)
+        elif df:
+            return {"ok": False, "status": "error", "error": "don't-fragment is not supported here"}
+        s.setblocking(False)
+        sel.register(s, selectors.EVENT_READ)
+        pkt = _icmp_packet(ident, seq, _icmp_payload(size, token, seq))
+        t0 = time.perf_counter()
+        try:
+            s.sendto(pkt, (ip, 0))
+        except OSError as e:
+            if e.errno == errno.EMSGSIZE:      # bigger than this machine's own link (or known path) MTU
+                return {"ok": False, "status": "packet too big", "from": "", "local": True}
+            if e.errno in (errno.EPERM, errno.EACCES):   # this machine's own firewall refused to send it
+                return {"ok": False, "status": "blocked", "error": "outgoing ICMP blocked by a local firewall"}
+            return {"ok": False, "status": "error", "error": str(e)}
+        deadline = t0 + timeout
+        while True:
+            left = deadline - time.perf_counter()
+            if left <= 0 or not sel.select(left):
+                return {"ok": False, "status": "timeout"}
+            if errq:
+                try:
+                    _d, anc, _fl, _a = s.recvmsg(512, 512, socket.MSG_ERRQUEUE)
+                    t = time.perf_counter()
+                    for level, ctype, cdata in anc:
+                        if level != socket.IPPROTO_IP or ctype != _LINUX_IP_RECVERR or len(cdata) < 16:
+                            continue
+                        eno, origin, etype, ecode = struct.unpack("=IBBB", cdata[:7])
+                        frm = socket.inet_ntoa(cdata[20:24]) if len(cdata) >= 24 else ""
+                        if origin == 2:            # SO_EE_ORIGIN_ICMP: a router answered
+                            st = ("ttl expired" if etype == 11 else
+                                  "packet too big" if (etype == 3 and ecode == 4) else
+                                  "host unreachable" if etype == 3 else f"icmp {etype}/{ecode}")
+                            return {"ok": False, "status": st, "from": frm, "rtt_ms": round((t - t0) * 1000.0, 3)}
+                        if origin == 1 and eno == errno.EMSGSIZE:   # SO_EE_ORIGIN_LOCAL
+                            return {"ok": False, "status": "packet too big", "from": "", "local": True}
+                except (BlockingIOError, InterruptedError):
+                    pass
+                except OSError:
+                    pass
+            try:
+                data, src, rttl = _icmp_recv(s, recv_ttl)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError as e:
+                return {"ok": False, "status": "error", "error": str(e)}
+            t = time.perf_counter()
+            p = _icmp_parse(data, rttl)
+            if not p:
+                continue
+            typ, code, _pid, _pseq, payload, rttl = p
+            if typ == 0 and payload.startswith(_ICMP_MAGIC + token) and src == ip:
+                return {"ok": True, "status": "ok", "from": src, "ttl": rttl, "rtt_ms": round((t - t0) * 1000.0, 3)}
+            if typ in (3, 11, 12) and kind == "raw":
+                q = _icmp_quoted(payload)
+                if q and q[0] == ident and q[1] == seq:
+                    st = ("ttl expired" if typ == 11 else "packet too big" if (typ == 3 and code == 4)
+                          else "host unreachable" if typ == 3 else "parameter problem")
+                    return {"ok": False, "status": st, "from": src, "ttl": rttl, "rtt_ms": round((t - t0) * 1000.0, 3)}
+    finally:
+        sel.close()
+        s.close()
+
+
+def icmp_echo(ip, timeout=1.0, ttl=None, df=False, size=32):
+    """One echo request with full detail - the building block of the precise ping, traceroute and MTU
+    tools: {"ok", "status", "rtt_ms", "ttl", "from", ...}. status is "ok", "timeout", "ttl expired",
+    "host unreachable", "packet too big" or an error. TTL / don't-fragment need a native path."""
+    method = icmp_method()
+    try:
+        if method == "win":
+            return _win_echo(ip, timeout, ttl=ttl, df=df, size=size)
+        if method in ("dgram", "raw"):
+            return _sock_echo(ip, timeout, ttl=ttl, df=df, size=size, kind=method)
+    except Exception as e:
+        if ttl or df:
+            return {"ok": False, "status": "error", "error": str(e)}
+    if ttl or df:
+        return {"ok": False, "status": "error", "error": "needs native ICMP (not available here)"}
+    ok, rttl, ms = (ping_rtt if _overridden("ping_rtt") else _ping_cmd)(ip, int(timeout * 1000))
+    return {"ok": bool(ok), "status": "ok" if ok else "timeout", "from": ip if ok else "", "ttl": rttl, "rtt_ms": ms}
+
+
+# ---------------------------------------------------------------- neighbour (ARP) table
+def _parse_proc_arp(text):
+    """{ip: mac} from Linux /proc/net/arp - complete entries only (flag 0x2), never the all-zero MAC of an
+    address that failed to resolve, and never a broadcast/multicast MAC."""
+    out = {}
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or not re.match(IPV4 + "$", parts[0]):
+            continue
+        try:
+            flags = int(parts[2], 16)
+        except ValueError:
+            continue
+        mac = norm_mac(parts[3])
+        if flags & 0x2 and len(mac) == 17 and mac != "00:00:00:00:00:00" and not int(mac[:2], 16) & 1:
+            out[parts[0]] = mac
+    return out
+
+
+def _parse_ipnettable(raw):
+    """{ip: mac} from a Windows MIB_IPNETTABLE: a DWORD row count, then 24-byte MIB_IPNETROWs (index, MAC
+    length, 8 MAC bytes, IPv4 in network order, type). Dynamic (3) and static (4) rows only - 2 marks an
+    address that did NOT resolve. Pure bytes in, so it is tested on every OS."""
+    out = {}
+    if len(raw) < 4:
+        return out
+    n = struct.unpack_from("<I", raw, 0)[0]
+    for i in range(n):
+        off = 4 + 24 * i
+        if off + 24 > len(raw):
+            break
+        _idx, alen = struct.unpack_from("<II", raw, off)
+        mac_b = raw[off + 8:off + 14]
+        addr = raw[off + 16:off + 20]
+        typ = struct.unpack_from("<I", raw, off + 20)[0]
+        if typ not in (3, 4) or alen != 6 or mac_b[0] & 1 or mac_b == b"\x00" * 6:
+            continue
+        out[socket.inet_ntoa(addr)] = ":".join("%02x" % b for b in mac_b)
+    return out
+
+
+def _win_neighbours():
+    import ctypes
+    lib = getattr(ctypes, "WinDLL")("iphlpapi.dll")
+    lib.GetIpNetTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
+    lib.GetIpNetTable.restype = ctypes.c_uint32
+    size = ctypes.c_uint32(0)
+    rc = lib.GetIpNetTable(None, ctypes.byref(size), 0)
+    for _ in range(4):
+        if rc == 232:                          # ERROR_NO_DATA: the table is empty
+            return {}
+        if rc not in (0, 122):                 # 122 = ERROR_INSUFFICIENT_BUFFER, size now holds the need
+            raise OSError(f"GetIpNetTable failed ({rc})")
+        buf = ctypes.create_string_buffer(size.value + 4096)
+        size = ctypes.c_uint32(len(buf))
+        rc = lib.GetIpNetTable(buf, ctypes.byref(size), 0)
+        if rc == 0:
+            return _parse_ipnettable(buf.raw)
+    raise OSError(f"GetIpNetTable failed ({rc})")
+
+
+def _native_neighbours():
+    """{ip: mac} from the OS neighbour cache without starting a process, or None where there is no native
+    reader (macOS) - arp_table() then asks the arp command, as it always did."""
+    if OS == "Windows":
+        return _win_neighbours()
+    if OS == "Linux" and os.path.exists("/proc/net/arp"):
+        with open("/proc/net/arp", encoding="ascii", errors="replace") as f:
+            return _parse_proc_arp(f.read())
+    return None
+
+
+# ---------------------------------------------------------------- TCP: many connects on one selector
+# 4.0 polite mode: when set (an int), no more than this many TCP probes are in flight at once - a scan job's
+# "polite" range sets it for the duration of that range (netscout_intel.scope). None = the normal cap below.
+SCAN_INFLIGHT_CAP = None
+
+
+def tcp_concurrency():
+    cap = _tcp_concurrency_base()
+    return min(cap, int(SCAN_INFLIGHT_CAP)) if SCAN_INFLIGHT_CAP else cap
+
+
+def _tcp_concurrency_base():
+    """How many connects may be in flight at once: Windows' select() takes 512 sockets per call; elsewhere
+    the open-file limit (raised once to what the OS allows, max 8192) less headroom for the rest of the app."""
+    if os.name == "nt":
+        return 480
+    lim = _TCP_STATE.get("limit")
+    if lim is None:
+        lim = 1024
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            want = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
+            if soft != resource.RLIM_INFINITY and soft < want:
+                try:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+                except (ValueError, OSError):
+                    pass
+            soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+            lim = 8192 if soft == resource.RLIM_INFINITY else int(soft)
+        except Exception:
+            pass
+        _TCP_STATE["limit"] = lim
+    return max(32, min(1500, lim - 200))
+
+
+def _tcp_round(pairs, timeout, cancel, cap, results):
+    sel = selectors.DefaultSelector()
+    queue = collections.deque(pairs)
+    inflight = collections.deque()               # (deadline, sock) in start order = deadline order
+    try:
+        while queue or sel.get_map():
+            if cancel is not None and cancel.is_set():
+                break
+            while queue and len(sel.get_map()) < cap:
+                pair = queue.popleft()
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                except OSError:
+                    if not sel.get_map():
+                        continue                 # can't open even one socket: give this pair up
+                    queue.appendleft(pair)       # out of descriptors: wait for some to finish
+                    break
+                s.setblocking(False)
+                t0 = time.perf_counter()
+                try:
+                    rc = s.connect_ex(pair)
+                except OSError as e:
+                    rc = e.errno or -1
+                if rc == 0 or rc in _TCP_REFUSED:
+                    results[pair] = ("open" if rc == 0 else "closed", round((time.perf_counter() - t0) * 1000.0, 3))
+                    s.close()
+                    continue
+                if rc not in _TCP_PENDING:
+                    s.close()                    # unreachable / not permitted: no answer for this pair
+                    continue
+                sel.register(s, selectors.EVENT_WRITE, (pair, t0))
+                inflight.append((t0 + timeout, s))
+            now = time.perf_counter()
+            while inflight and (inflight[0][0] <= now or inflight[0][1].fileno() == -1):
+                _dl, s = inflight.popleft()
+                if s.fileno() != -1:
+                    try:
+                        sel.unregister(s)
+                    except (KeyError, ValueError):
+                        pass
+                    s.close()
+            if not sel.get_map():
+                continue
+            wait = inflight[0][0] - now if inflight else 0.05
+            for key, _mask in sel.select(max(0.0, min(wait, 0.25))):
+                s, (pair, t0) = key.fileobj, key.data
+                t = time.perf_counter()
+                try:
+                    err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as e:
+                    err = e.errno or -1
+                try:
+                    sel.unregister(s)
+                except (KeyError, ValueError):
+                    pass
+                if err == 0:
+                    results[pair] = ("open", round((t - t0) * 1000.0, 3))
+                elif err in _TCP_REFUSED:
+                    results[pair] = ("closed", round((t - t0) * 1000.0, 3))
+                s.close()
+    finally:
+        for key in list(sel.get_map().values()):
+            try:
+                key.fileobj.close()
+            except OSError:
+                pass
+        sel.close()
+        for _dl, s in inflight:
+            if s.fileno() != -1:
+                s.close()
+
+
+def tcp_probe_many(pairs, timeout=0.4, cancel=None, retry=None, concurrency=None):
+    """Connect-probe many (ip, port) pairs at once - non-blocking sockets on one selector, each with its own
+    deadline. Returns {(ip, port): ("open" | "closed", ms)}; a pair that never answered (filtered, or nobody
+    there) is simply absent. `retry` = hosts known to be up: their silent ports get one more try, so a SYN
+    lost on busy Wi-Fi can't hide an open port."""
+    pairs = list(dict.fromkeys((str(h), int(p)) for h, p in pairs))
+    results = {}
+    if not pairs:
+        return results
+    cap = concurrency or tcp_concurrency()
+    _tcp_round(pairs, timeout, cancel, cap, results)
+    if retry is not None and not (cancel is not None and cancel.is_set()):
+        up = set(retry) | {h for (h, _p) in results}
+        again = [pr for pr in pairs if pr not in results and pr[0] in up]
+        if again:
+            _tcp_round(again, timeout, cancel, cap, results)
+    return results
+
+
+# ---------------------------------------------------------------- names: DNS / NetBIOS / mDNS in bursts
+def _dns_ptr_query(qid, ip, qclass=1):
+    q = struct.pack("!HHHHHH", qid & 0xFFFF, 0x0100 if qclass == 1 else 0, 1, 0, 0, 0)
+    for label in ipaddress.ip_address(ip).reverse_pointer.split("."):
+        q += bytes([len(label)]) + label.encode("ascii")
+    return q + b"\x00" + struct.pack("!HH", 12, qclass)
+
+
+def _dns_ptr_answer(data):
+    """(qid, rcode, name) from a DNS/mDNS response - name '' when it carries no PTR answer - or None."""
+    if len(data) < 12:
+        return None
+    qid, flags, qd, an = struct.unpack("!HHHH", data[:8])
+    if not flags & 0x8000:                      # a query, not a response
+        return None
+    off = 12
+    try:
+        for _ in range(qd):
+            off = _dns_name(data, off)[1] + 4
+        for _ in range(an):
+            _nm, off = _dns_name(data, off)
+            rtype, _cls, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+            if rtype == 12:
+                return qid, flags & 0xF, _dns_name(data, off + 10)[0].rstrip(".")
+            off += 10 + rdlen
+    except Exception:
+        pass
+    return qid, flags & 0xF, ""
+
+
+def dns_servers(info=None):
+    """This machine's IPv4 DNS servers, in order: from net_info(), else /etc/resolv.conf. [] when unknown -
+    the caller then falls back to the OS resolver rather than asking some public server about local IPs."""
+    found = re.findall(IPV4, str((info or {}).get("dns") or ""))
+    if not found and OS != "Windows":
+        try:
+            with open("/etc/resolv.conf", encoding="utf-8", errors="replace") as f:
+                found = re.findall(rf"^\s*nameserver\s+({IPV4})", f.read(), re.M)
+        except OSError:
+            pass
+    return list(dict.fromkeys(ip for ip in found if not ip.startswith("0.")))
+
+
+def resolve_names(ips, timeout=1.2, cancel=None, servers=None, dns=True, netbios=True, mdns=True):
+    """Names for many addresses in one wait: {ip: {"dns": name, "netbios": name, "nb_mac": mac, "mdns": name}}.
+    A key is present only when that service ANSWERED ("dns": "" means the DNS server said there is no
+    name - a definite miss, cached like hostname_of's). Unanswered DNS queries are re-sent once halfway
+    through the wait, to the next server if there is one."""
+    ips = [ip for ip in dict.fromkeys(ips) if ip]
+    out = {ip: {} for ip in ips}
+    if not ips:
+        return out
+    servers = list(servers or [])
+    sel = selectors.DefaultSelector()
+    socks = []
+    qid_ip = {}
+    try:
+        def open_udp(tag):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setblocking(False)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            except OSError:
+                pass
+            socks.append(s)
+            sel.register(s, selectors.EVENT_READ, tag)
+            return s
+
+        def send_all(s, items):
+            for payload, dest in items:
+                try:
+                    s.sendto(payload, dest)
+                except (BlockingIOError, InterruptedError):
+                    time.sleep(0.002)
+                    try:
+                        s.sendto(payload, dest)
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+
+        sdns = open_udp("dns") if (dns and servers) else None
+        if sdns is not None:
+            base = random.getrandbits(16)
+            for i, ip in enumerate(ips):
+                qid_ip[(base + i) & 0xFFFF] = ip
+            send_all(sdns, [(_dns_ptr_query(q, ip), (servers[0], 53)) for q, ip in qid_ip.items()])
+        if netbios:
+            send_all(open_udp("nb"), [(NBSTAT_QUERY, (ip, 137)) for ip in ips])
+        if mdns:
+            send_all(open_udp("md"), [(_dns_ptr_query(0, ip, qclass=0x8001), (ip, 5353)) for ip in ips])
+        t0 = time.perf_counter()
+        deadline, resend_at = t0 + timeout, t0 + timeout / 2.0
+        resent = False
+        while True:
+            now = time.perf_counter()
+            if now >= deadline or (cancel is not None and cancel.is_set()):
+                break
+            if sdns is not None and not resent and now >= resend_at:
+                resent = True
+                srv = servers[1] if len(servers) > 1 else servers[0]
+                send_all(sdns, [(_dns_ptr_query(q, ip), (srv, 53)) for q, ip in qid_ip.items()
+                                if "dns" not in out[ip]])
+            if sdns is not None and not netbios and not mdns and all("dns" in out[ip] for ip in ips):
+                break                           # only DNS asked and every query answered: done early
+            for key, _m in sel.select(max(0.0, min(deadline, resend_at if not resent else deadline) - now)):
+                s, tag = key.fileobj, key.data
+                while True:
+                    try:
+                        data, addr = s.recvfrom(4096)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except ConnectionResetError:
+                        continue      # Windows: an earlier datagram's "port unreachable" - keep reading
+                    except OSError:
+                        break
+                    src = addr[0]
+                    if tag == "dns":
+                        a = _dns_ptr_answer(data)
+                        if a and src in servers and a[0] in qid_ip:
+                            ip = qid_ip[a[0]]
+                            if a[2]:
+                                out[ip]["dns"] = a[2]
+                            elif a[1] == 3 or (a[1] == 0 and "dns" not in out[ip]):
+                                out[ip].setdefault("dns", "")    # NXDOMAIN / no data: definitely no name
+                    elif tag == "nb" and src in out:
+                        try:
+                            rec = parse_nbstat(data)
+                        except Exception:
+                            rec = {}
+                        if rec.get("name"):
+                            out[src]["netbios"] = rec["name"]
+                        if rec.get("mac") and rec["mac"] != "00:00:00:00:00:00":
+                            out[src]["nb_mac"] = rec["mac"]
+                    elif tag == "md" and src in out:
+                        a = _dns_ptr_answer(data)
+                        if a and a[2]:
+                            out[src]["mdns"] = re.sub(r"\.local\.?$", "", a[2])
+    finally:
+        sel.close()
+        for s in socks:
+            s.close()
+    for ip, rec in out.items():                 # share the answers with hostname_of()'s session cache
+        if "dns" in rec:
+            if len(_RDNS_CACHE) >= _RDNS_CACHE_MAX:
+                _RDNS_CACHE.clear()
+            _RDNS_CACHE[ip] = rec["dns"]
+    return out
+
+
+def scan_summary(stats=None):
+    """One line on how the last scan went: total time, the phases, and which methods this OS allowed."""
+    st = stats if stats is not None else SCAN_STATS
+    if not st:
+        return ""
+    ph = st.get("phases") or {}
+    parts = [f"{k} {ph[k]:.1f}" for k in ("ping", "ports", "discovery", "identify") if k in ph]
+    meth = (st.get("methods") or {}).get("icmp", "")
+    return (f"Scan finished in {st.get('total', 0):.1f} s: {st.get('found', 0)} device(s) of {st.get('addresses', 0)} "
+            f"addresses" + (f" ({', '.join(parts)} s)" if parts else "") +
+            (f", {ICMP_METHOD_NAMES.get(meth, meth)}" if meth else ""))
+
+
+def _proxy_arp_filter(arp, gateway=""):
+    """Drop the flood a proxy-ARP router causes - one MAC answering for a large share of the subnet - so it
+    doesn't turn into hundreds of phantom devices. The router keeps its own entry."""
+    by_mac = {}
+    for ip, mac in arp.items():
+        by_mac.setdefault(mac, []).append(ip)
+    out = dict(arp)
+    for mac, ips in by_mac.items():
+        if len(ips) >= max(8, len(arp) // 4) and len(ips) > 1:
+            for ip in ips:
+                if ip != gateway:
+                    out.pop(ip, None)
+    return out
+
+
+class _CallFlag:
+    """Adapts a stopped() callable to the cancel.is_set() interface the native probes take."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def is_set(self):
+        return bool(self.fn())
+
+
+def _ports_and_names(hosts, me_ip, want_ports, ptimeout, cancel, info, alive_hint):
+    """Open ports and names for `hosts`, the two jobs side by side: (open_ports {ip: [ports]}, names {ip: {...}},
+    answered {ips that answered any TCP probe}). Native - every connect on one selector, each name service in
+    one burst - unless probe / hostname_of were replaced, then the old per-pair thread pool, exactly."""
+    stopped = (lambda: cancel is not None and cancel.is_set())
+    targets = [h for h in hosts if h != me_ip]
+    open_ports = {h: [] for h in hosts}
+    names = {}
+    answered = set()
+    name_fut, name_jobs = None, {}
+    native_tcp, native_names = not _overridden("probe"), not _overridden("hostname_of")
+    with cf.ThreadPoolExecutor(64) as ex:
+        if native_names:
+            name_fut = ex.submit(resolve_names, hosts, 1.2, cancel, dns_servers(info))
+        else:
+            name_jobs = {ip: ex.submit(hostname_of, ip) for ip in hosts}
+        if want_ports and targets:
+            done = False
+            if native_tcp:
+                try:
+                    res = tcp_probe_many([(h, p) for h in targets for p in PORTS], timeout=ptimeout, cancel=cancel,
+                                         retry=set(alive_hint) & set(targets))
+                    for (h, p), (st, _ms) in res.items():
+                        answered.add(h)
+                        if st == "open":
+                            open_ports[h].append(p)
+                    done = True
+                except Exception:
+                    open_ports, answered = {h: [] for h in hosts}, set()
+            if not done:
+                jobs = [ex.submit(lambda a, b: None if stopped() else probe(a, b, ptimeout), ip, p)
+                        for ip in targets for p in PORTS]
+                for j in jobs:
+                    r = j.result()
+                    if r:
+                        open_ports[r[0]].append(r[1])
+        if not native_names:
+            names = {ip: {"dns": f.result()} for ip, f in name_jobs.items()}
+    if native_names:
+        try:
+            names = name_fut.result() if name_fut is not None else {}
+        except Exception:
+            names = {}
+        need = [ip for ip in hosts if "dns" not in names.get(ip, {})]
+        if need and not stopped():
+            # the DNS server didn't answer for these (or none is known): the OS resolver gets a bounded try -
+            # it also knows the hosts file and, on Windows, LLMNR - without holding the scan up
+            fb = cf.ThreadPoolExecutor(_workers(len(need), hi=64))
+            futs = {ip: fb.submit(hostname_of, ip) for ip in need}
+            cf.wait(list(futs.values()), timeout=2.5)
+            for ip, f in futs.items():
+                names.setdefault(ip, {})["dns"] = (f.result() or "") if f.done() and not f.exception() else ""
+            fb.shutdown(wait=False)
+    for p in open_ports.values():
+        p.sort()
+    return open_ports, names, answered
+
+
+def fingerprint_many(ips, devs, ssdp=None, names=None, cancel=None):
+    """fingerprint() for many hosts at once, with every probe of every host as its own job, so the whole
+    phase takes about as long as the slowest single probe rather than the sum of a host's probes. Names
+    come from resolve_names()' bursts when given. Returns {ip: fingerprint dict}."""
+    ssdp = ssdp or {}
+    if _overridden("fingerprint"):
+        with cf.ThreadPoolExecutor(64) as ex:
+            res = list(ex.map(lambda ip: fingerprint(ip, set(devs[ip]["ports"]), ssdp.get(ip)), ips))
+        return dict(zip(ips, res))
+    out = {ip: {"netbios": devs[ip].get("netbios", ""), "mdns": devs[ip].get("mdns", ""), "upnp": {}, "http": {},
+                "snmp": {}, "tls": {}} for ip in ips}
+    jobs = []
+
+    def first(fn, ip, ports):
+        for p in ports:
+            if cancel is not None and cancel.is_set():
+                return {}
+            r = fn(ip, p)
+            if r:
+                return r
+        return {}
+
+    if not ips:
+        return out
+    with cf.ThreadPoolExecutor(_workers(len(ips) * 3, hi=128)) as ex:
+        comms = snmp_fallback_communities()
+        try:
+            import netscout_intel.svcprobe  # noqa: F401
+            have5 = True
+        except ImportError:
+            have5 = False
+        for ip in ips:
+            ports = set(devs[ip]["ports"])
+            nm = None if names is None else names.get(ip)
+            if nm is None:                            # no burst answers: ask this host, as fingerprint() did
+                jobs.append((ip, "netbios", ex.submit(netbios_name, ip)))
+                jobs.append((ip, "mdns", ex.submit(mdns_name, ip)))
+            else:
+                for k in ("netbios", "mdns"):
+                    if nm.get(k):
+                        out[ip][k] = nm[k]
+            rec = ssdp.get(ip)
+            if rec and rec.get("location"):
+                jobs.append((ip, "upnp", ex.submit(upnp_details, ip, rec["location"])))
+            web = [p for p in (80, 8080, 8000) if p in ports]
+            if web:
+                jobs.append((ip, "http", ex.submit(first, http_banner, ip, web)))
+            if comms:                                 # 5.0: no community guessing (see snmp_fallback_communities)
+                jobs.append((ip, "snmp", ex.submit(snmp_get, ip, None, comms)))
+            jobs.append((ip, "extras", ex.submit(identify_extras, ip, ports, devs[ip].get("ttl"), cancel)))
+            tls = [p for p in TLS_PORTS if p in ports]
+            if tls:
+                jobs.append((ip, "tls", ex.submit(first, tls_cert, ip, tls)))
+            if 22 in ports and not have5:             # 4.1: the SSH greeting (5.0 reads it in "extras")
+                jobs.append((ip, "ssh", ex.submit(grab_banner, ip, 22)))
+            if printer_candidate(devs[ip]):
+                jobs.append((ip, "printer", ex.submit(printer_status, ip, ports, 2.0, bool(comms))))
+            for pname, pfn in device_probes_for(devs[ip]):     # recognition 2.0: ask it who it is
+                jobs.append((ip, "probe:" + pname, ex.submit(pfn, ip)))
+        for ip, key, fut in jobs:
+            try:
+                val = fut.result()
+            except Exception:
+                val = None
+            if key in ("netbios", "mdns"):
+                if val:                               # never blank out a name another method already found
+                    out[ip][key] = val
+            elif key == "probe:smb":
+                if val:
+                    out[ip]["smb"] = val
+            elif key == "ssh":
+                if isinstance(val, str) and val.startswith("SSH-"):
+                    out[ip]["ssh"] = val[:160]
+            elif key == "extras":
+                out[ip]["services"], out[ip]["stack"] = (val or {}).get("services", []), (val or {}).get("stack", {})
+                ssh = next((r["banner"] for r in out[ip]["services"] if r.get("service") == "ssh"
+                            and str(r.get("banner", "")).startswith("SSH-")), "")
+                if ssh:
+                    out[ip]["ssh"] = ssh[:160]
+            elif key.startswith("probe:"):
+                if val:
+                    out[ip].setdefault("idents", []).append(val)
+            else:
+                out[ip][key] = val or {}
+    return out
+
+
 def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=None):
+    t_start = time.perf_counter()
+    stats: Dict[str, Any] = {"phases": {}, "methods": {}}
+
+    def lap(name, t0):
+        stats["phases"][name] = round(time.perf_counter() - t0, 2)
+
     deep = ports if deep is None else deep
     stopped = (lambda: cancel is not None and cancel.is_set())
     me_ip = info.get("ip") or ""
@@ -1755,138 +4368,152 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
             net = ipaddress.ip_network(f"{me_ip}/24", strict=False)
     me_in = bool(me_ip) and ipaddress.ip_address(me_ip) in net
     hosts = [str(h) for h in net.hosts()]
+    ipkey = (lambda x: tuple(map(int, x.split("."))))
     log(f"Scanning {net} ({len(hosts)} addresses)...")
-    # Bonjour/mDNS discovery runs alongside the ping sweep: it finds devices that ignore ping entirely
-    # (iPhones, many smart-home gadgets) and tells what they are, at no extra wall-clock cost
-    mdns_box, mdns_t = {}, None
-    if deep and me_in:
-        def _mb():
-            try:
-                mdns_box.update(mdns_browse(me_ip, cancel=cancel))
-            except Exception:
-                pass
-        mdns_t = threading.Thread(target=_mb, daemon=True)
-        mdns_t.start()
-    # WS-Discovery in parallel too: cameras, printers and Windows PCs that drop ping still answer it
-    wsd_box, wsd_t = {}, None
-    if deep and me_in:
-        def _wb():
-            try:
-                wsd_box.update(wsd_browse(me_ip, cancel=cancel))
-            except Exception:
-                pass
-        wsd_t = threading.Thread(target=_wb, daemon=True)
-        wsd_t.start()
-    # NetBIOS broadcast in parallel: one packet to the subnet broadcast, and every Windows / Samba host
-    # answers with its name and MAC - catches the machines that block ping, at the cost of a single packet
-    nbns_box, nbns_t = {}, None
-    if deep and me_in and net.num_addresses <= 65536:
-        bcast = str(net.broadcast_address)
 
-        def _nb():
+    def background(fn, box):
+        def _run():
             try:
-                nbns_box.update(nbns_broadcast(bcast, bind_ip=me_ip, cancel=cancel))
+                box.update(fn())
             except Exception:
                 pass
-        nbns_t = threading.Thread(target=_nb, daemon=True)
-        nbns_t.start()
-    # Active ARP sweep in parallel (Linux + root only): asks every address on the segment for its MAC and
-    # catches devices that are silent to ping and to every other probe. Returns {} and costs nothing where
-    # it isn't available, so the scan still has all its other discovery methods.
-    arp_box, arp_sweep_t = {}, None
-    if deep and me_in and net.num_addresses <= 4096:
-        def _as():
-            try:
-                arp_box.update(arp_sweep(net, me_ip, cancel=cancel))
-            except Exception:
-                pass
-        arp_sweep_t = threading.Thread(target=_as, daemon=True)
-        arp_sweep_t.start()
-    with cf.ThreadPoolExecutor(_workers(len(hosts))) as ex:
-        res = list(ex.map(lambda h: (False, None, None) if stopped() else ping_rtt(h, 450), hosts))
-    if stopped():
-        return []
-    t_sweep = time.time()
-    alive = {h for h, (ok, _, _) in zip(hosts, res) if ok}
-    ttls = {h: t for h, (ok, t, _) in zip(hosts, res) if ok and t}
-    rtts = {h: m for h, (ok, _, m) in zip(hosts, res) if ok and m is not None}
-    arp = {ip: mac for ip, mac in arp_table().items() if ipaddress.ip_address(ip) in net
-           and ip != str(net.broadcast_address) and not ipaddress.ip_address(ip).is_multicast}
-    # a single dropped ICMP packet shouldn't hide a real device, and some devices never answer ping at
-    # all (ICMP blocked) but do answer a TCP connection - both are checked before giving up on an address.
-    missed = [h for h in hosts if h not in alive and h not in arp]
-    if missed and not stopped():
-        log(f"Re-checking {len(missed)} silent address(es) (packet loss, or ICMP may be blocked)...")
-        with cf.ThreadPoolExecutor(_workers(len(missed))) as ex:
-            res2 = list(ex.map(lambda h: (False, None, None) if stopped() else ping_rtt(h), missed))
-        rescued = 0
-        for h, (ok, t, m) in zip(missed, res2):
-            if ok:
-                alive.add(h)
-                rescued += 1
-                if t:
-                    ttls[h] = t
-                if m is not None:
-                    rtts[h] = m
-        if rescued:
-            log(f"{rescued} answered on the second try (packet loss on the first ping).")
-        still_missing = [h for h in missed if h not in alive]
-        if still_missing and not stopped():
-            # One parallel sweep over every (address, port) pair, tuned to how fast this network actually
-            # is - a silent address costs about one connect timeout instead of nine in series, so the whole
-            # fallback finishes in a fraction of the time and still finds every ping-silent, TCP-reachable host.
-            tcp_only = tcp_sweep(still_missing, timeout=adaptive_timeout(rtts.values()), stopped=stopped)
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return t
+
+    # The slow listeners start first and run alongside everything else: Bonjour/mDNS (iPhones, smart-home
+    # gadgets that ignore ping), WS-Discovery (cameras, printers, Windows PCs), a NetBIOS broadcast (every
+    # Windows / Samba host answers with name + MAC), active ARP (Linux + root) and SSDP/UPnP. Their waits
+    # overlap the sweep instead of following it.
+    t_disc = time.perf_counter()
+    mdns_box, wsd_box, nbns_box, arp_box, ssdp_box = {}, {}, {}, {}, {}
+    mdns_t = background(lambda: mdns_browse(me_ip, cancel=cancel), mdns_box) if (deep and me_in) else None
+    wsd_t = background(lambda: wsd_browse(me_ip, cancel=cancel), wsd_box) if (deep and me_in) else None
+    nbns_t = (background(lambda: nbns_broadcast(str(net.broadcast_address), bind_ip=me_ip, cancel=cancel), nbns_box)
+              if (deep and me_in and net.num_addresses <= 65536) else None)
+    conflicts = {}
+    arp_sweep_t = (background(lambda: arp_sweep(net, me_ip, cancel=cancel, conflicts=conflicts), arp_box)
+                   if (deep and me_in and net.num_addresses <= 4096) else None)
+    ssdp_t = background(lambda: ssdp_discover(me_ip), ssdp_box) if (deep and me_in) else None
+    # active neighbour discovery, every OS (no admin): poke each address so quiet devices that drop ping and
+    # announce nothing still land in the ARP cache (they must answer ARP to be on the LAN). Overlaps the sweep.
+    poke_box = {}
+    poke_t = (background(lambda: neighbor_poke(net, me_ip, cancel=cancel), poke_box)
+              if (deep and me_in and net.num_addresses <= 4096) else None)
+    oui_box = {}
+    oui_t = background(lambda: {"oui": load_oui(log=log)}, oui_box) if vendors else None
+
+    t0 = time.perf_counter()
+    # a replaced ping or neighbour source means a simulated network: keep to the matching classic path
+    icmp = "cmd" if (_overridden("ping_rtt") or _overridden("arp_table")) else icmp_method()
+    stats["methods"]["icmp"] = icmp
+    if icmp != "cmd":
+        # native: one burst to every address, a second only to the silent ones (see icmp_sweep)
+        echo = icmp_sweep(hosts, timeouts=(0.45, 0.6), cancel=cancel, method=icmp)
+        if stopped():
+            return []
+        t_sweep = time.time()
+        alive = set(echo)
+        ttls = {h: t for h, (_m, t) in echo.items() if t}
+        rtts = {h: m for h, (m, _t) in echo.items() if m is not None}
+        arp = _proxy_arp_filter({ip: mac for ip, mac in arp_table().items() if ipaddress.ip_address(ip) in net
+                                 and ip != str(net.broadcast_address) and not ipaddress.ip_address(ip).is_multicast},
+                                info.get("gateway") or "")
+        lap("ping", t0)
+        missed = [h for h in hosts if h not in alive and h not in arp]
+        # On your own subnet ARP is the final word: every device present answered it while being pinged (a
+        # host firewall can't block ARP), so an address that isn't in the table has nobody behind it - a TCP
+        # knock there could only time out. Elsewhere (a routed or VPN network, or no readable ARP table) the
+        # TCP fallback still runs and finds ping-silent hosts as before.
+        if missed and not stopped() and not (me_in and arp):
+            log(f"Checking {len(missed)} silent address(es) over TCP (ICMP may be blocked on this network)...")
+            t1 = time.perf_counter()
+            tcp_only = tcp_sweep(missed, timeout=adaptive_timeout(rtts.values()), stopped=stopped)
+            lap("tcp fallback", t1)
             if tcp_only:
                 log(f"{len(tcp_only)} more answered a TCP connection but never ping (ICMP blocked) - still counted.")
             alive |= tcp_only
-    if mdns_t is not None:
-        mdns_t.join(timeout=4.0)
-        mdns_box = dict(list(mdns_box.items()))
+    else:
+        with cf.ThreadPoolExecutor(_workers(len(hosts))) as ex:
+            res = list(ex.map(lambda h: (False, None, None) if stopped() else ping_rtt(h, 450), hosts))
+        if stopped():
+            return []
+        t_sweep = time.time()
+        alive = {h for h, (ok, _, _) in zip(hosts, res) if ok}
+        ttls = {h: t for h, (ok, t, _) in zip(hosts, res) if ok and t}
+        rtts = {h: m for h, (ok, _, m) in zip(hosts, res) if ok and m is not None}
+        arp = {ip: mac for ip, mac in arp_table().items() if ipaddress.ip_address(ip) in net
+               and ip != str(net.broadcast_address) and not ipaddress.ip_address(ip).is_multicast}
+        # a single dropped ICMP packet shouldn't hide a real device, and some devices never answer ping at
+        # all (ICMP blocked) but do answer a TCP connection - both are checked before giving up on an address.
+        missed = [h for h in hosts if h not in alive and h not in arp]
+        if missed and not stopped():
+            log(f"Re-checking {len(missed)} silent address(es) (packet loss, or ICMP may be blocked)...")
+            with cf.ThreadPoolExecutor(_workers(len(missed))) as ex:
+                res2 = list(ex.map(lambda h: (False, None, None) if stopped() else ping_rtt(h), missed))
+            rescued = 0
+            for h, (ok, t, m) in zip(missed, res2):
+                if ok:
+                    alive.add(h)
+                    rescued += 1
+                    if t:
+                        ttls[h] = t
+                    if m is not None:
+                        rtts[h] = m
+            if rescued:
+                log(f"{rescued} answered on the second try (packet loss on the first ping).")
+            still_missing = [h for h in missed if h not in alive]
+            if still_missing and not stopped():
+                # One parallel sweep over every (address, port) pair, tuned to how fast this network actually
+                # is - a silent address costs about one connect timeout, not nine in series.
+                tcp_only = tcp_sweep(still_missing, timeout=adaptive_timeout(rtts.values()), stopped=stopped)
+                if tcp_only:
+                    log(f"{len(tcp_only)} more answered a TCP connection but never ping (ICMP blocked) - still counted.")
+                alive |= tcp_only
+        lap("ping", t0)
+    if stopped():
+        return []
+
+    # Ports and names for everything found so far start NOW, while the listeners above are still waiting
+    # for late answers; anything those listeners add gets its own (small) second round afterwards.
+    ptimeout = adaptive_timeout(list(rtts.values()))
+    t_pn = time.perf_counter()
+    early = sorted(set(arp) | alive | ({me_ip} if me_in else set()), key=ipkey)
+    if ports:
+        log("Probing common ports...")
+    early_box = {}
+
+    def _early():
+        try:
+            early_box["r"] = _ports_and_names(early, me_ip, ports, ptimeout, cancel, info, alive)
+        except Exception as e:                       # never lose the scan over it: redone in the foreground
+            early_box["err"] = e
+    early_t = threading.Thread(target=_early, daemon=True)
+    early_t.start()
+
+    def absorb(thread, box, wait, what):
+        if thread is None:
+            return {}
+        thread.join(timeout=wait)
+        got = dict(list(box.items()))
         extra = set()
-        for ip in mdns_box:
+        for ip in got:
             try:
                 if ipaddress.ip_address(ip) in net and ip != str(net.broadcast_address):
                     extra.add(ip)
             except ValueError:
                 pass
         newly = extra - alive - set(arp)
-        if newly:
-            log(f"{len(newly)} more device(s) found through Bonjour/mDNS (they don't answer ping).")
-        alive |= extra
-        if stopped():
-            return []
-    if wsd_t is not None:
-        wsd_t.join(timeout=4.0)
-        wsd_box = dict(list(wsd_box.items()))
-        extra = set()
-        for ip in wsd_box:
-            try:
-                if ipaddress.ip_address(ip) in net and ip != str(net.broadcast_address):
-                    extra.add(ip)
-            except ValueError:
-                pass
-        newly = extra - alive - set(arp)
-        if newly:
-            log(f"{len(newly)} more device(s) found through WS-Discovery (cameras / printers / PCs that ignore ping).")
-        alive |= extra
-        if stopped():
-            return []
-    if nbns_t is not None:
-        nbns_t.join(timeout=3.0)
-        nbns_box = dict(list(nbns_box.items()))
-        extra = set()
-        for ip in nbns_box:
-            try:
-                if ipaddress.ip_address(ip) in net and ip != str(net.broadcast_address):
-                    extra.add(ip)
-            except ValueError:
-                pass
-        newly = extra - alive - set(arp)
-        if newly:
-            log(f"{len(newly)} more device(s) found through NetBIOS (Windows / file-sharing hosts that ignore ping).")
-        alive |= extra
-        if stopped():
-            return []
+        if newly and what:
+            log(f"{len(newly)} more device(s) found through {what}.")
+        alive.update(extra)
+        return got
+
+    mdns_box = absorb(mdns_t, mdns_box, 4.0, "Bonjour/mDNS (they don't answer ping)")
+    wsd_box = absorb(wsd_t, wsd_box, 4.0, "WS-Discovery (cameras / printers / PCs that ignore ping)")
+    nbns_box = absorb(nbns_t, nbns_box, 3.0, "NetBIOS (Windows / file-sharing hosts that ignore ping)")
+    if stopped():
+        return []
     if arp_sweep_t is not None:
         arp_sweep_t.join(timeout=4.0)
         arp_box = dict(list(arp_box.items()))
@@ -1898,19 +4525,65 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
             arp.setdefault(ip, mac)        # ARP reply carries the MAC even for otherwise-silent devices
         if stopped():
             return []
-    found = sorted(set(arp) | alive | ({me_ip} if me_in else set()), key=lambda x: tuple(map(int, x.split("."))))
+    if poke_t is not None:
+        poke_t.join(timeout=5.0)
+        poke_box = _proxy_arp_filter(dict(list(poke_box.items())), info.get("gateway") or "")
+        newly = {ip for ip in poke_box if ip not in alive and ip not in arp}
+        if newly:
+            log(f"{len(newly)} more device(s) found by active neighbour discovery - they answer ARP but drop "
+                "ping, run no services we probe and announce nothing (a phone or laptop in private / stealth mode).")
+        for ip, mac in poke_box.items():
+            alive.add(ip)
+            arp.setdefault(ip, mac)
+        if stopped():
+            return []
+    lap("discovery", t_disc)
+    found = sorted(set(arp) | alive | ({me_ip} if me_in else set()), key=ipkey)
     log(f"{len(found)} device(s) answered. Identifying them...")
-    oui = load_oui(log=log) if vendors else {}
+    early_t.join()
+    if "r" in early_box:
+        open_ports, names, answered = early_box["r"]
+    else:
+        open_ports, names, answered = _ports_and_names(early, me_ip, ports, ptimeout, cancel, info, alive)
+    late = [ip for ip in found if ip not in open_ports]
+    if late and not stopped():
+        p2, n2, a2 = _ports_and_names(late, me_ip, ports, ptimeout, cancel, info, alive)
+        open_ports.update(p2)
+        names.update(n2)
+        answered |= a2
+    lap("ports", t_pn)
+    if stopped():
+        return []
+    if oui_t is not None:
+        oui_t.join()
+    oui = oui_box.get("oui") if vendors else {}
+    if vendors and oui is None:
+        oui = load_oui(log=log)
+    oui = oui or {}
     ipv6_by_mac = ipv6_neighbors() if net is None or net == ipaddress.ip_network(f"{me_ip}/{info.get('mask', 32)}", strict=False) else {}
     devs = {}
     for ip in found:
         mac = arp.get(ip, "")
         first = int(mac.split(":")[0], 16) if mac else 0
         ipv6 = sorted(ipv6_by_mac.get(mac, [])) if mac else []
-        devs[ip] = {"ip": ip, "mac": mac, "alive": ip in alive or ip == me_ip, "ports": [], "ttl": ttls.get(ip), "rtt": rtts.get(ip),
-                    "vendor": vendor_of(mac, oui),
-                    "random_mac": bool(mac) and bool(first & 2), "hostname": "", "netbios": "", "mdns": "",
+        nm = names.get(ip) or {}
+        devs[ip] = {"ip": ip, "mac": mac, "alive": ip in alive or ip == me_ip, "ports": list(open_ports.get(ip) or []),
+                    "ttl": ttls.get(ip), "rtt": rtts.get(ip), "vendor": vendor_of(mac, oui),
+                    "random_mac": bool(mac) and bool(first & 2), "hostname": nm.get("dns", ""),
+                    "netbios": nm.get("netbios", ""), "mdns": nm.get("mdns", ""),
                     "upnp": {}, "http": {}, "ipv6": ", ".join(ipv6)}
+        if ip in answered:
+            devs[ip]["tcp_seen"] = True              # answered a TCP probe (even a refusal): certainly there
+        nb_mac = nm.get("nb_mac") or ""
+        if mac and nb_mac and nb_mac != mac and not int(nb_mac[:2], 16) & 2 and not int(mac[:2], 16) & 2 \
+                and ip not in conflicts:
+            # ARP answered with one machine, NetBIOS with another: two devices may share this address
+            # (or one machine has several adapters) - a hint, kept apart from the hard ARP evidence
+            devs[ip]["mac_mismatch"] = nb_mac
+        if not mac and nb_mac:                       # NetBIOS node status reports the MAC with no ARP entry
+            devs[ip]["mac"] = nm["nb_mac"]
+            devs[ip]["vendor"] = vendor_of(nm["nb_mac"], oui)
+            devs[ip]["random_mac"] = bool(int(nm["nb_mac"].split(":")[0], 16) & 2)
     for ip, rec in nbns_box.items():
         if ip in devs:
             if rec.get("name"):
@@ -1930,32 +4603,16 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
             devs[ip]["mdns_names"] = sorted(rec.get("names") or [])
             devs[ip]["mdns_model"] = rec.get("model", "")
             devs[ip]["mdns_txt"] = dict(rec.get("txt") or {})
-    with cf.ThreadPoolExecutor(64) as ex:
-        ssdp_f = ex.submit(ssdp_discover, me_ip) if (deep and me_in) else None
-        # hostname lookups and port probes write to different keys of the same per-ip dicts and have no
-        # data dependency on each other, so both are submitted to the shared pool together instead of one
-        # strictly waiting for the other to finish first - genuine wall-clock time saved, same results.
-        hostname_jobs = {ip: ex.submit(hostname_of, ip) for ip in found}
-        if ports:
-            log("Probing common ports...")
-        # tune the per-port connect timeout to this network's measured speed - a fast LAN needn't wait
-        # the full fixed timeout on every firewalled port (see adaptive_timeout); slow networks are unchanged
-        ptimeout = adaptive_timeout(list(rtts.values()))
-        port_jobs = ([ex.submit(lambda a, b: None if stopped() else probe(a, b, ptimeout), ip, p)
-                      for ip in found if ip != me_ip for p in PORTS] if ports else [])
-        for ip, fut in hostname_jobs.items():
-            devs[ip]["hostname"] = fut.result()
-        for j in port_jobs:
-            r = j.result()
-            if r:
-                devs[r[0]]["ports"].append(r[1])
-        if deep and not stopped():
-            log("Fingerprinting (NetBIOS, mDNS, UPnP, web interface)...")
-            ssdp = ssdp_f.result() if ssdp_f else {}
-            others = [ip for ip in found if ip != me_ip]
-            fps = ex.map(lambda ip: fingerprint(ip, set(devs[ip]["ports"]), ssdp.get(ip)), others)
-            for ip, fp in zip(others, fps):
-                devs[ip].update(fp)
+    t_id = time.perf_counter()
+    if deep and not stopped():
+        log("Fingerprinting (SNMP, UPnP, web interface, TLS, NetBIOS, mDNS)...")
+        if ssdp_t is not None:
+            ssdp_t.join(timeout=3.0)
+        others = [ip for ip in found if ip != me_ip]
+        native_names = not _overridden("hostname_of")
+        for ip, fp in fingerprint_many(others, devs, dict(list(ssdp_box.items())),
+                                       names if native_names else None, cancel).items():
+            devs[ip].update(fp)
     if stopped():
         return []
     # devices first seen by TCP or mDNS (not ping) often had no ARP entry yet when the table was read;
@@ -1976,7 +4633,7 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
     # ARP-only addresses: the device answered nothing we sent. Either it is there and silent (a phone
     # asleep, a locked-down IoT box) or it left and only its cache entry remains - the OS can tell which.
     arp_only = [ip for ip, d in devs.items() if ip != me_ip and not d["alive"] and not d["ports"]
-                and ip not in mdns_box and ip not in wsd_box and ip not in nbns_box]
+                and not d.get("tcp_seen") and ip not in mdns_box and ip not in wsd_box and ip not in nbns_box]
     if arp_only and not stopped():
         try:
             gone = drop_arp_ghosts(arp_only, t_sweep, log=log, cancel=cancel)
@@ -1987,15 +4644,29 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
         for ip in arp_only:
             if ip in devs:
                 devs[ip]["arp_only"] = True
+    for ip, macs in conflicts.items():
+        if ip in devs:
+            devs[ip]["ip_conflict"] = sorted(macs)
     for d in devs.values():
         d["ports"].sort()
         identify(d, info.get("gateway"))
+        if d.get("ip_conflict"):
+            d["risk_notes"] = list(d.get("risk_notes") or []) + [
+                "IP ADDRESS CONFLICT: " + " and ".join(d["ip_conflict"]) + " both answer for this address - "
+                "connections to it will randomly reach the wrong machine; give one of them another address"]
+            d["risk"] = worst([d.get("risk") if d.get("risk") != "NONE" else "", "MEDIUM"]) or "MEDIUM"
+        elif d.get("mac_mismatch"):
+            d["risk_notes"] = list(d.get("risk_notes") or []) + [
+                f"possible IP conflict: ARP shows {d['mac']}, the device's own NetBIOS reports {d['mac_mismatch']} "
+                "(or it simply has more than one network adapter)"]
         if d["ip"] == me_ip:  # the machine running the scan
             d["name"] = socket.gethostname()
             d["type"] = "Computer"
             d["os"] = {"Windows": "Windows", "Linux": "Linux", "Darwin": "macOS"}.get(OS, OS)
             d["label"] = f"{d['brand'] + ' ' if d['brand'] else ''}{d['os']} computer (this device)"
             d["ipv6"] = d["ipv6"] or ", ".join(info.get("ipv6_all") or [])
+            d["confidence"], d["evidence"] = 100, ["this computer - the one running the scan"]
+    lap("identify", t_id)
     result = list(devs.values())
     apply_notes(result)           # saved notes/tags survive every re-scan - keyed by MAC, not by this run
     # Both of these read files that were already being written and never read back for this purpose: the
@@ -2005,6 +4676,11 @@ def scan(info, ports=True, vendors=True, log=print, cancel=None, deep=None, net=
         apply_seen(result)
     except Exception:
         pass                      # history is a convenience; a damaged folder must not fail a scan
+    stats.update(total=round(time.perf_counter() - t_start, 2), found=len(result), addresses=len(hosts),
+                 network=str(net))
+    SCAN_STATS.clear()
+    SCAN_STATS.update(stats)
+    log(scan_summary(stats))
     return result
 
 
@@ -2046,6 +4722,275 @@ def link_quality(stats):
     if jit >= 10 or avg >= 120:
         return "OK"
     return "GOOD"
+
+
+# --- precise ping, fast traceroute, path MTU, DNS speed test (native ICMP / raw DNS) --------------------
+def resolve_ipv4(host):
+    """`host` (a name or an address) -> an IPv4 address string. Raises OSError if it doesn't resolve."""
+    host = str(host or "").strip()
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"{host} does not resolve to an IPv4 address")
+    return infos[0][4][0]
+
+
+def ping_stats(rtts, sent):
+    """Statistics of a ping run, to the microsecond: min / avg / median / p95 / max / stdev / jitter (mean
+    change between consecutive replies), loss %, and the quality word link_quality() gives it."""
+    vals = [float(v) for v in rtts if v is not None]
+    out = {"sent": sent, "received": len(vals), "loss": round(100.0 * (sent - len(vals)) / sent, 1) if sent else None,
+           "min": None, "avg": None, "median": None, "p95": None, "max": None, "stdev": None, "jitter": None}
+    if vals:
+        s = sorted(vals)
+        mean = sum(vals) / len(vals)
+        out.update(min=round(s[0], 3), max=round(s[-1], 3), avg=round(mean, 3),
+                   median=round(s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2, 3),
+                   p95=round(s[min(len(s) - 1, int(math.ceil(0.95 * len(s))) - 1)], 3),
+                   stdev=round(math.sqrt(sum((v - mean) ** 2 for v in vals) / len(vals)), 3))
+        if len(vals) > 1:
+            out["jitter"] = round(sum(abs(b - a) for a, b in zip(vals, vals[1:])) / (len(vals) - 1), 3)
+    out["quality"] = link_quality(out) if vals else ("BAD" if sent else "")
+    return out
+
+
+def ping_series(host, count=4, interval=1.0, timeout=2.0, size=32, cancel=None, on_reply=None):
+    """A precise ping run: `count` echoes (0 = until cancelled), `interval` seconds apart, each reported as
+    it happens through on_reply(seq, result) - see icmp_echo for the result. Returns ping_stats() plus
+    "target", "ttl" and "method". Raises OSError when `host` doesn't resolve."""
+    ip = resolve_ipv4(host)
+    rtts, sent, ttl, seq = [], 0, None, 0
+    while count == 0 or seq < count:
+        if cancel is not None and cancel.is_set():
+            break
+        seq += 1
+        t0 = time.monotonic()
+        r = icmp_echo(ip, timeout=timeout, size=size)
+        sent += 1
+        if r.get("ok"):
+            rtts.append(r.get("rtt_ms"))
+            ttl = r.get("ttl") or ttl
+        if on_reply is not None:
+            on_reply(seq, r)
+        if count and seq >= count:
+            break
+        rest = interval - (time.monotonic() - t0)
+        if rest > 0:
+            if cancel is not None:
+                if cancel.wait(rest):
+                    break
+            else:
+                time.sleep(rest)
+    out = ping_stats(rtts, sent)
+    out.update(target=ip, ttl=ttl, method=icmp_method())
+    return out
+
+
+def ping_reply_line(seq, r, ip):
+    """One readable line per echo, the same on every OS and in every language."""
+    if r.get("ok"):
+        ms = r.get("rtt_ms")
+        t = f"{ms:.3f} ms" if isinstance(ms, (int, float)) else "?"
+        return f"Reply from {r.get('from') or ip}: seq={seq} time={t}" + (f" TTL={r['ttl']}" if r.get("ttl") else "")
+    st = r.get("status") or "no reply"
+    via = f" (from {r['from']})" if r.get("from") and r.get("from") != ip else ""
+    return f"seq={seq}: {st}{via}" + (f" - {r['error']}" if r.get("error") else "")
+
+
+def ping_summary_lines(st):
+    if not st.get("sent"):
+        return []
+    lines = [f"{st['received']}/{st['sent']} replies, {st['loss']:.1f}% loss"]
+    if st.get("min") is not None:
+        lines.append(f"min {st['min']:.3f}  avg {st['avg']:.3f}  median {st['median']:.3f}  p95 {st['p95']:.3f}  "
+                     f"max {st['max']:.3f} ms")
+        lines.append(f"stdev {st['stdev']:.3f} ms" + (f"  jitter {st['jitter']:.3f} ms" if st.get("jitter") is not None else "")
+                     + (f"  -  link quality: {st['quality']}" if st.get("quality") else ""))
+    return lines
+
+
+def traceroute_native(host, max_hops=30, timeout=1.0, probes=3, cancel=None, on_hop=None):
+    """Trace the route with native ICMP echo and rising TTL - every hop probed AT THE SAME TIME (each hop
+    is its own short series), so a full trace takes about `probes` x `timeout` instead of the minutes
+    tracert spends waiting on silent routers one after another. Returns (hops, target_ip, error); hops are
+    {"hop", "ips", "rtts", "lost"}, the same shape parse_trace_line() gives, ending at the target."""
+    try:
+        target = resolve_ipv4(host)
+    except OSError as e:
+        return [], "", str(e)
+    if icmp_method() == "cmd":
+        return [], target, "native ICMP is not available here"
+    results = {}
+
+    def hop(ttl):
+        h = {"hop": ttl, "ips": [], "rtts": [], "lost": 0, "reached": False}
+        for _ in range(probes):
+            if cancel is not None and cancel.is_set():
+                break
+            r = icmp_echo(target, timeout=timeout, ttl=ttl)
+            frm = r.get("from") or ""
+            if frm and (r.get("ok") or r.get("status") in ("ttl expired", "host unreachable", "port unreachable",
+                                                            "network unreachable", "packet too big")):
+                if frm not in h["ips"]:
+                    h["ips"].append(frm)
+                if r.get("rtt_ms") is not None:
+                    h["rtts"].append(r["rtt_ms"])
+                if r.get("ok") or frm == target:
+                    h["reached"] = True
+            else:
+                h["lost"] += 1
+        results[ttl] = h
+
+    with cf.ThreadPoolExecutor(max_hops) as ex:
+        list(ex.map(hop, range(1, max_hops + 1)))
+    hops = []
+    for ttl in range(1, max_hops + 1):
+        h = results.get(ttl)
+        if h is None:
+            break
+        hops.append({k: h[k] for k in ("hop", "ips", "rtts", "lost")})
+        if on_hop is not None:
+            on_hop(hops[-1])
+        if h["reached"]:
+            break
+    return hops, target, ""
+
+
+def trace_hop_line(h, names=None):
+    names = names or {}
+    if not h["ips"]:
+        return f"{h['hop']:>3}  *  (no answer)"
+    rt = "  ".join(f"{v:.2f} ms" for v in h["rtts"][:3])
+    ip = h["ips"][0]
+    nm = names.get(ip) or ""
+    return f"{h['hop']:>3}  {ip:<16}{rt}" + (f"   {nm}" if nm else "") + (f"   (+{len(h['ips']) - 1} more)" if len(h["ips"]) > 1 else "")
+
+
+def path_mtu(host, timeout=1.0, cancel=None, low=576, high=1500):
+    """The largest packet that reaches `host` without being fragmented, found with don't-fragment echoes and
+    a binary search. Returns {"target", "mtu", "local_limit", "tests", "error"}: mtu None when even the
+    smallest test got no answer. Explains a VPN or PPPoE line that breaks big transfers but not pings."""
+    out = {"target": "", "mtu": None, "local_limit": None, "tests": 0, "error": ""}
+    try:
+        out["target"] = ip = resolve_ipv4(host)
+    except OSError as e:
+        out["error"] = str(e)
+        return out
+    if icmp_method() == "cmd":
+        out["error"] = "needs native ICMP (not available here)"
+        return out
+
+    def fits(total):
+        for _ in range(2):                          # a lost packet must not read as "too big"
+            out["tests"] += 1
+            r = icmp_echo(ip, timeout=timeout, df=True, size=total - 28)
+            if r.get("ok"):
+                return True
+            if r.get("status") == "packet too big":
+                if r.get("local"):
+                    out["local_limit"] = total
+                return False
+            if r.get("status") == "error":
+                out["error"] = r.get("error") or "error"
+                return False
+            if cancel is not None and cancel.is_set():
+                return False
+        return False
+
+    if not fits(low):
+        out["error"] = out["error"] or "no answer even to a small don't-fragment ping (ping blocked?)"
+        return out
+    lo, hi = low, high
+    if fits(hi):
+        out["mtu"] = hi
+        return out
+    while hi - lo > 1 and not (cancel is not None and cancel.is_set()):
+        mid = (lo + hi) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid
+    out["mtu"] = lo
+    return out
+
+
+def mtu_lines(r):
+    if r.get("mtu") is None:
+        return [f"PATH MTU to {r.get('target') or '?'}: could not be measured - {r.get('error') or 'no answer'}"]
+    m = r["mtu"]
+    note = ("standard Ethernet - nothing shrinks packets on the way" if m >= 1500 else
+            "PPPoE (DSL/fibre login) - normal for that kind of line" if m == 1492 else
+            "a tunnel or VPN on the way shrinks packets - normal for VPNs; if big downloads or some sites hang "
+            "while ping works, lower the MTU on the tunnel or enable MSS clamping" if m < 1492 else "")
+    lines = [f"PATH MTU to {r['target']}: {m} bytes ({m - 28} bytes of ping data + 28 bytes of headers)",
+             f"   {note}" if note else "", f"   ({r['tests']} test packets)"]
+    return [ln for ln in lines if ln]
+
+
+DNS_BENCH_SERVERS = (("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"), ("Quad9", "9.9.9.9"),
+                     ("OpenDNS", "208.67.222.222"))
+DNS_BENCH_NAMES = ("google.com", "microsoft.com", "wikipedia.org", "apple.com", "amazon.com", "github.com")
+
+
+def dns_benchmark(servers=None, names=DNS_BENCH_NAMES, rounds=2, timeout=2.0, cancel=None, info=None):
+    """How fast each DNS server answers, measured the same way for all: every name asked `rounds` times
+    (the first answer may need the server to look it up, later ones come from its cache). Your own DNS
+    server(s) are included and marked. Returns rows sorted fastest first: {"name", "server", "mine",
+    "median", "first", "cached", "ok", "fail"} - times in ms."""
+    mine = dns_servers(info if info is not None else (net_info() or {}))
+    rows = [("Your DNS" if i == 0 else f"Your DNS #{i + 1}", s, True) for i, s in enumerate(mine[:2])]
+    for nm, s in (servers or DNS_BENCH_SERVERS):
+        if s not in mine:
+            rows.append((nm, s, False))
+
+    def bench(row):
+        label, srv, is_mine = row
+        firsts, cached, fails = [], [], 0
+        for name in names:
+            for k in range(rounds):
+                if cancel is not None and cancel.is_set():
+                    break
+                try:
+                    _recs, meta = dns_query(name, "A", server=srv, timeout=timeout)
+                except Exception:
+                    meta = {"ms": None, "error": "failed"}
+                ms = meta.get("ms")
+                if ms is None or meta.get("error") or meta.get("rcode") not in (0, None):
+                    fails += 1
+                    continue
+                (firsts if k == 0 else cached).append(float(ms))
+        allv = sorted(firsts + cached)
+        med = allv[len(allv) // 2] if allv else None
+        return {"name": label, "server": srv, "mine": is_mine, "median": round(med, 2) if med is not None else None,
+                "first": round(sum(firsts) / len(firsts), 2) if firsts else None,
+                "cached": round(sum(cached) / len(cached), 2) if cached else None,
+                "ok": len(allv), "fail": fails}
+
+    with cf.ThreadPoolExecutor(max(1, len(rows))) as ex:
+        res = list(ex.map(bench, rows))
+    return sorted(res, key=lambda r: (r["median"] is None, r["median"] or 0))
+
+
+def dns_bench_lines(rows):
+    if not rows:
+        return ["No DNS servers to test."]
+    lines = [f"{'DNS SERVER':<22}{'ADDRESS':<17}{'MEDIAN':>9}{'1ST ASK':>10}{'CACHED':>9}  ANSWERED",
+             "-" * 80]
+    for r in rows:
+        f = (lambda v: f"{v:.1f} ms" if v is not None else "-")
+        lines.append(f"{r['name']:<22}{r['server']:<17}{f(r['median']):>9}{f(r['first']):>10}{f(r['cached']):>9}  "
+                     f"{r['ok']}/{r['ok'] + r['fail']}" + ("   <- yours" if r["mine"] else ""))
+    best = next((r for r in rows if r["median"] is not None), None)
+    mine = next((r for r in rows if r["mine"] and r["median"] is not None), None)
+    if best and mine and best is not mine and mine["median"] > best["median"] * 1.5 and mine["median"] - best["median"] > 5:
+        lines.append(f"\n{best['name']} ({best['server']}) answers {mine['median'] - best['median']:.0f} ms faster than "
+                     f"your DNS server - switching would make every new website open a little quicker.")
+    elif mine:
+        lines.append("\nYour DNS server is among the fastest here - nothing to gain by switching.")
+    return lines
 
 
 # --- LLDP / CDP neighbours (needs elevation) -------------------------------------------------------------
@@ -2319,12 +5264,36 @@ def dhcp_lines(servers, note="", expected=""):
 # Written against the wire format directly rather than pulling in pysnmp, to keep the stdlib-only
 # promise. SNMP's encoding is BER, which is simple enough for the few types a GET response can contain.
 SNMP_OIDS = {"1.3.6.1.2.1.1.1.0": "sysdescr",    # free-text model/firmware string
+             "1.3.6.1.2.1.1.2.0": "sysobjectid", # vendor's OID branch: names the maker exactly
              "1.3.6.1.2.1.1.3.0": "sysuptime",   # hundredths of a second since boot
              "1.3.6.1.2.1.1.5.0": "sysname",     # the device's own configured name
              "1.3.6.1.2.1.1.6.0": "syslocation"}
 # "public" is the default read community on an enormous amount of gear, which is exactly why port 161
 # is flagged as a risk in the first place. Tried in order; the first that answers wins.
-SNMP_COMMUNITIES = ("public", "private")
+# 5.0: community strings are credentials. NetScout no longer guesses them: "private" (commonly the WRITE
+# community) is never tried, and "public" only when the operator typed it or switched on
+# netsec "snmp_try_public" (NETWORK SECURITY > SNMP 'PUBLIC'). See snmp_fallback_communities().
+SNMP_COMMUNITIES = ("public",)
+_SNMP_FALLBACK_CACHE = [0.0, ()]
+
+
+def snmp_fallback_communities():
+    """Communities to try when none was typed: ("public",) only if the operator switched that on, else ()
+    - an SNMP query then is simply not sent. Cached for 5 s (a scan asks once per host)."""
+    now = time.monotonic()
+    if now - _SNMP_FALLBACK_CACHE[0] > 5.0:
+        try:
+            on = bool(netsec_config_load().get("snmp_try_public"))
+        except Exception:                      # unreadable config = the safe default: no guessing
+            on = False
+        _SNMP_FALLBACK_CACHE[:] = [now, ("public",) if on else ()]
+    return _SNMP_FALLBACK_CACHE[1]
+
+
+def snmp_no_community_text(ip):
+    return (f"No SNMP community was given for {ip}. Type the switch's read community, or add the switch with "
+            "SNMPv3 (NETWORK SECURITY > SNMPv3 LOGIN). NetScout does not guess community strings; to let it try "
+            "the factory default 'public', switch on NETWORK SECURITY > SNMP 'PUBLIC'.")
 
 
 def _ber_len(n):
@@ -2339,10 +5308,13 @@ def _ber_tlv(tag, payload):
 
 
 def _ber_int(n):
-    if n == 0:
-        return _ber_tlv(0x02, b"\x00")
-    b = n.to_bytes((n.bit_length() + 8) // 8, "big", signed=True)
-    return _ber_tlv(0x02, b.lstrip(b"\x00") or b"\x00")
+    """Minimal two's-complement INTEGER. A leading 0x00 is only dropped when the next byte keeps the sign
+    (high bit clear): blindly stripping it turned e.g. 0x00 0x9F... into a NEGATIVE number, so about 1 in
+    250 request IDs came back as a different id and the reply was thrown away."""
+    b = n.to_bytes((n.bit_length() + 8) // 8 or 1, "big", signed=True)
+    while len(b) > 1 and ((b[0] == 0x00 and not b[1] & 0x80) or (b[0] == 0xFF and b[1] & 0x80)):
+        b = b[1:]
+    return _ber_tlv(0x02, b)
 
 
 def _ber_oid(oid):
@@ -2412,7 +5384,9 @@ def _oid_str(b):
 def _snmp_scalar(tag, val):
     if tag == 0x04:                                        # OCTET STRING
         return val.decode("utf-8", "replace").strip()
-    if tag in (0x02, 0x41, 0x42, 0x43, 0x44, 0x45):        # INTEGER / Counter / Gauge / TimeTicks
+    if tag == 0x02:                                        # INTEGER: two's complement (-2 = "unknown" in
+        return int.from_bytes(val, "big", signed=True) if val else 0   # printer tables; was misread as 254)
+    if tag in (0x41, 0x42, 0x43, 0x44, 0x45):              # Counter / Gauge / TimeTicks: unsigned
         return int.from_bytes(val, "big") if val else 0
     if tag == 0x06:
         return _oid_str(val)
@@ -2421,13 +5395,15 @@ def _snmp_scalar(tag, val):
     return val.decode("utf-8", "replace").strip() if val else None
 
 
-def snmp_get(ip, oids=None, communities=SNMP_COMMUNITIES, timeout=0.6, port=161):
+def snmp_get(ip, oids=None, communities=None, timeout=0.6, port=161):
     """Read-only SNMP v2c GET. Returns {short_name: value} or {} if nothing answered.
 
     Deliberately quiet: a device with 161 closed, a wrong community, a v3-only agent or an ACL that
     drops us all look the same from here - no answer - and none of them is worth a message to the user
     during a scan. UDP, so a single short timeout is the whole cost of asking.
     """
+    if communities is None:                     # 5.0: nothing typed = only what the operator allowed
+        communities = snmp_fallback_communities()
     oids = oids or list(SNMP_OIDS)
     for community in communities:
         varbinds = b"".join(_ber_tlv(0x30, _ber_oid(o) + _ber_tlv(0x05, b"")) for o in oids)
@@ -2574,10 +5550,13 @@ def snmp_ports(ip, community=None, log=print, cancel=None, port=161):
     Returns ([{port fields}], error). Ethernet ports only - the loopbacks, VLANs and tunnels that
     share the same table are filtered out, because none of them has a cable to be wrong about.
     """
-    first = snmp_get(ip, communities=[community] if community else SNMP_COMMUNITIES, port=port)
+    comms = [community] if community else list(snmp_fallback_communities())
+    if not comms:
+        return [], snmp_no_community_text(ip)
+    first = snmp_get(ip, communities=comms, port=port)
     if not first:
         return [], (f"{ip} did not answer SNMP. The switch needs SNMP v2c enabled and a read community "
-                    "this machine is allowed to use (the default 'public' and 'private' were tried).")
+                    f"this machine is allowed to use (tried: {'the community you typed' if community else 'public'}).")
     comm = first.get("community", "public")
     cols = {}
     for key, base in IF_COLS.items():
@@ -2682,7 +5661,9 @@ def _snmp_locate(switch_ip, mac, community=None, port=161):
     the switch's own forwarding table. The read community that worked is returned so a follow-up write
     does not have to rediscover it."""
     mac = norm_mac(mac)
-    probe = snmp_get(switch_ip, communities=[community] if community else SNMP_COMMUNITIES, port=port)
+    if not community and not snmp_fallback_communities():
+        return None, "", "", snmp_no_community_text(switch_ip)
+    probe = snmp_get(switch_ip, communities=[community] if community else snmp_fallback_communities(), port=port)
     if not probe:
         return None, "", "", f"{switch_ip} did not answer SNMP."
     comm = probe.get("community", "public")
@@ -2768,7 +5749,9 @@ def switch_portmap(ip, community=None, inventory=None, ports=None, log=print, ca
             return [], err
     if cancel is not None and cancel.is_set():
         return ports, ""
-    probe = snmp_get(ip, communities=[community] if community else SNMP_COMMUNITIES, port=port)
+    if not community and not snmp_fallback_communities():
+        return [], snmp_no_community_text(ip)
+    probe = snmp_get(ip, communities=[community] if community else snmp_fallback_communities(), port=port)
     comm = probe.get("community", community or "public")
     fdb = _fdb_entries(snmp_walk(ip, FDB_Q_PORT, community=comm, port=port), FDB_Q_PORT, True)
     if not fdb:                                             # simpler switch: classic, VLAN-less table
@@ -3058,7 +6041,7 @@ def firewall_block_host(ip, block=True, host_os=None):
     outs, ok_all = [], True
     for argv in cmds:
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=20, **NOWIN)
+            r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=20, **NOWIN)
             if r.returncode != 0:
                 ok_all = False
                 outs.append(((r.stdout or "") + (r.stderr or "")).strip())
@@ -3294,7 +6277,7 @@ def firewall_set(on=True):
         return False, ("No firewall front-end this tool can drive was found. On Linux, install ufw "
                        "(sudo apt install ufw) or firewalld, then try again.")
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=20, text=True, **NOWIN)
+        p = subprocess.run(cmd, capture_output=True, timeout=20, text=True, errors="replace", **NOWIN)
     except Exception as e:
         return False, f"Could not run the firewall command ({e}). {admin}"
     if p.returncode == 0:
@@ -3368,7 +6351,7 @@ def set_mac(iface, mac):
                      ["ip", "link", "set", "dev", iface, "address", mac],
                      ["ip", "link", "set", "dev", iface, "up"]):
             try:
-                p = subprocess.run(["sudo", "-n"] + args, capture_output=True, timeout=15, text=True, **NOWIN)
+                p = subprocess.run(["sudo", "-n"] + args, capture_output=True, timeout=15, text=True, errors="replace", **NOWIN)
             except Exception as e:
                 return False, f"Could not run the command ({e}). This needs sudo."
             if p.returncode != 0:
@@ -3377,7 +6360,7 @@ def set_mac(iface, mac):
         return True, f"{iface} is now using {mac}. Reconnect to the network if it didn't come back on its own."
     if OS == "Darwin":
         try:
-            p = subprocess.run(["sudo", "-n", "ifconfig", iface, "ether", mac], capture_output=True, timeout=15, text=True, **NOWIN)
+            p = subprocess.run(["sudo", "-n", "ifconfig", iface, "ether", mac], capture_output=True, timeout=15, text=True, errors="replace", **NOWIN)
         except Exception as e:
             return False, f"Could not run the command ({e}). This needs an administrator password."
         if p.returncode == 0:
@@ -3419,37 +6402,379 @@ def type_filter(devs, wanted):
 
 
 def scan_lines(devs):
-    lines = [f"{'IP':<16}{'MAC':<19}{'TYPE':<10}{'DEVICE':<42}{'NAME':<24}{'OS':<14}{'IPv6':<30}{'VENDOR':<30}NOTE",
-             "-" * 170]
+    lines = [f"{'IP':<16}{'MAC':<19}{'TYPE':<10}{'SURE':<6}{'DEVICE':<42}{'NAME':<24}{'OS':<14}{'IPv6':<30}"
+             f"{'VENDOR':<30}NOTE", "-" * 176]
     for d in devs:
-        lines.append(f"{d['ip']:<16}{d['mac'] or '-':<19}{d['type']:<10}{d['label'][:40]:<42}"
-                     f"{d['name'][:22] or '-':<24}{d['os'] or '-':<14}{d.get('ipv6', '')[:28] or '-':<30}"
+        sure = f"{d['confidence']}%" if isinstance(d.get("confidence"), int) and d["type"] != "Unknown" else "-"
+        lines.append(f"{d['ip']:<16}{d['mac'] or '-':<19}{d['type']:<10}{sure:<6}{d['label'][:40]:<42}"
+                     f"{d['name'][:22] or '-':<24}{(d['os'] or '-')[:13]:<14}{d.get('ipv6', '')[:28] or '-':<30}"
                      f"{d['vendor'][:30] or '-':<30}{d.get('note') or '-'}")
-    lines.append(f"\n{len(devs)} device(s). Device names are best-effort: MAC vendor, hostnames (DNS/NetBIOS/mDNS), "
-                 f"UPnP, web banners, open ports and TTL.\n'Computer' = looks like a PC/laptop but can't tell which.")
+    lines.append(f"\n{len(devs)} device(s). Device names come from what each device says about itself (IPP, SNMP, "
+                 f"WS-Discovery, Bonjour, UPnP, NetBIOS, DNS) plus its MAC vendor, open ports and TTL. SURE = how\n"
+                 f"certain the TYPE is. 'Computer' = looks like a PC/laptop but can't tell which.")
+    printers = [d for d in devs if d.get("printer")]
+    if printers:
+        lines += ["", "PRINTERS (status, alerts and supply levels as each printer reports them)"]
+        for d in printers:
+            lines += printer_lines(d) + [""]
     return lines
 
 
 # ------------------------------------------------------- device notes / tags
-def _load_json(path, default):
+# ===================================================================== durable storage
+# Everything NetScout keeps between runs goes through this layer: notes and approvals, scan profiles, the
+# Guardian config and baseline, the scan history, the coverage survey, the gateway record, the action log,
+# the vendor cache, exports and (with its own SQLite safeguards further down) the asset inventory. It is
+# built so that a crash, a power cut, a full disk or two NetScout windows saving at the same moment can
+# never lose or corrupt what was already saved:
+#   * every write is all-or-nothing - temp file, flush, fsync, atomic rename, then the folder entry is
+#     synced too - so the file on disk is always the complete old version or the complete new one;
+#   * the previous good version is kept as a backup in a private ".netscout_safe" folder beside it;
+#   * a file that no longer parses is never deleted: it is moved into that folder as <name>.corrupt-<time>
+#     and the backup restored in its place, so one bad write or a hand edit gone wrong costs at most one
+#     change, never the whole store;
+#   * read-modify-write cycles (a note, an approval, a profile, the gateway record) hold a lock that works
+#     across processes, so two windows saving at once both keep their change;
+#   * store files are created owner-only (0600 on macOS/Linux; on Windows they live in the user profile).
+STORE_LOCK_WAIT = 10.0          # seconds to wait for another NetScout process to finish its save
+STORE_STALE_TMP = 600.0         # a temp file this old belongs to a writer that died: swept on the next save
+STORE_EVENTS = []               # recoveries this session, oldest first - see store_events()
+_STORE_LOCKS = {}               # abspath -> [threading.RLock, depth, lock-file fd]
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_event(path, event, detail=""):
+    STORE_EVENTS.append({"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                         "file": os.path.basename(path), "event": event, "detail": str(detail)[:200]})
+    del STORE_EVENTS[:-50]
+
+
+def store_events():
+    """Repairs made this session, newest first: [{"ts", "file", "event", "detail"}]. Empty when every file
+    was healthy - which is the normal case."""
+    return sorted(STORE_EVENTS + INV_EVENTS, key=lambda e: e["ts"], reverse=True)
+
+
+def _safe_dir(path):
+    """The private folder that holds a store file's backup, lock and any quarantined damaged copies."""
+    return os.path.join(os.path.dirname(os.path.abspath(path)), ".netscout_safe")
+
+
+def _ensure_safe_dir(folder):
+    if os.path.isdir(folder):
+        return
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if OS == "Windows":
+        try:                            # hide it like the dot-folders it mirrors (FILE_ATTRIBUTE_HIDDEN)
+            import ctypes
+            getattr(ctypes, "windll").kernel32.SetFileAttributesW(str(folder), 0x2)
+        except Exception:
+            pass
+
+
+def _bak_path(path):
+    return os.path.join(_safe_dir(path), os.path.basename(path) + ".bak")
+
+
+def _quarantine_path(folder, name):
+    """A not-yet-used <name>.corrupt-<time>-<pid>[-n] path in `folder`."""
+    base = os.path.join(folder, f"{name}.corrupt-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.getpid()}")
+    path, n = base, 1
+    while os.path.exists(path):
+        n += 1
+        path = f"{base}-{n}"
+    return path
+
+
+def _fsync_dir(folder):
+    """Flush a folder's directory entry so a rename survives a power cut (POSIX). NTFS journals the rename
+    itself and Windows can't open a folder this way, so it's a no-op there."""
+    if os.name == "nt":
+        return
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, type(default)) else default
-    except (OSError, ValueError):
+        fd = os.open(folder or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _replace_retry(src, dst, tries=40):
+    """os.replace, retried briefly on Windows, where a reader or a virus scanner that has the target open
+    makes the rename fail with 'access denied' for a few milliseconds."""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or i == tries - 1:
+                raise
+            time.sleep(0.025)
+
+
+def _sweep_stale_tmp(folder, name):
+    """Remove temp files a killed writer left for this target (only ones older than STORE_STALE_TMP, so a
+    save in progress in another window is never touched)."""
+    try:
+        old = time.time() - STORE_STALE_TMP
+        for p in glob.glob(os.path.join(glob.escape(folder), glob.escape("." + name + ".") + "*.tmp")):
+            try:
+                if os.path.getmtime(p) <= old:
+                    os.remove(p)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def durable_write_bytes(path, data, private=True):
+    """Atomically replace `path` with `data`: a temp file in the same folder, flushed and fsync'd, renamed
+    over the target, then the folder synced. Owner-only unless private=False. On any failure the temp file
+    is removed, the old file is left exactly as it was, and the error is raised. Returns the full path."""
+    path = os.path.abspath(path)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    _sweep_stale_tmp(folder, os.path.basename(path))
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if not private:
+            try:
+                os.chmod(tmp, 0o644)    # mkstemp creates owner-only; widen only when asked
+            except OSError:
+                pass
+        _replace_retry(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(folder)
+    return path
+
+
+def durable_write_text(path, text, private=False, newline=None):
+    """durable_write_bytes for text (UTF-8). newline=None writes the platform's line ending like a normal
+    text-mode file; newline="" or "\n" keeps the text's own endings (CSV, JSON)."""
+    if newline is None and os.linesep != "\n":
+        text = text.replace("\r\n", "\n").replace("\n", os.linesep)
+    return durable_write_bytes(path, text.encode("utf-8"), private=private)
+
+
+def durable_copy(src, dst, private=True):
+    """Copy a file durably (temp + fsync + atomic rename), streaming - for files too big to hold twice."""
+    dst = os.path.abspath(dst)
+    folder = os.path.dirname(dst)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        if not private:
+            try:
+                os.chmod(tmp, 0o644)
+            except OSError:
+                pass
+        _replace_retry(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(folder)
+    return dst
+
+
+def _read_json_file(path):
+    """(data, state) with state 'ok', 'missing', 'bad' (exists but is not valid JSON) or 'error' (can't be
+    read at all - permissions, a folder in the way - which is not damage and must not be 'repaired')."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "error"
+    try:
+        return json.loads(raw.decode("utf-8-sig")), "ok"
+    except (UnicodeDecodeError, ValueError):
+        return None, "bad"
+
+
+def durable_read_json(path, default):
+    """Load a store file; never raises. A missing file gives `default` (a deleted store stays deleted). A
+    damaged one - cut short, not JSON, or the wrong kind of data - is moved into the safe folder as
+    <name>.corrupt-<time> and the last good backup is restored in its place and returned; with no usable
+    backup the result is `default`. Every repair is listed by store_events()."""
+    want = type(default)
+    data, state = _read_json_file(path)
+    if state == "ok" and isinstance(data, want):
+        return data
+    if state in ("missing", "error"):
         return default
+    folder = _safe_dir(path)
+    kept = ""
+    try:
+        _ensure_safe_dir(folder)
+        kept = _quarantine_path(folder, os.path.basename(path))
+        _replace_retry(path, kept)
+    except OSError:
+        kept = ""
+    bak = _bak_path(path)
+    bdata, bstate = _read_json_file(bak)
+    if bstate == "ok" and isinstance(bdata, want):
+        try:
+            durable_copy(bak, path)
+        except OSError:
+            pass
+        _store_event(path, "restored from backup",
+                     f"damaged copy kept as {os.path.basename(kept)}" if kept else "damaged copy could not be moved")
+        return bdata
+    _store_event(path, "damaged, no usable backup",
+                 f"damaged copy kept as {os.path.basename(kept)}" if kept else "")
+    return default
+
+
+def durable_write_json(path, data, private=True, backup=True):
+    """Save `data` as JSON durably. The version it replaces becomes the backup - but only when that version
+    is itself valid, so a damaged file can never overwrite a good backup. Raises on failure (the old file
+    is untouched then)."""
+    raw = json.dumps(data, indent=1, sort_keys=True).encode("utf-8")
+    if backup:
+        try:
+            with open(path, "rb") as f:
+                old = f.read()
+            json.loads(old.decode("utf-8-sig"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            old = None
+        if old is not None and old != raw:
+            try:
+                _ensure_safe_dir(_safe_dir(path))
+                durable_write_bytes(_bak_path(path), old, private=True)
+            except OSError:
+                pass                    # a backup that can't be written must not block the save itself
+    return durable_write_bytes(path, raw, private=private)
+
+
+def durable_remove(path):
+    """Delete a store file AND its backup, so a deliberate 'clear' is not undone by the next repair."""
+    gone = False
+    for p in (path, _bak_path(path)):
+        try:
+            os.remove(p)
+            gone = gone or p == path
+        except OSError:
+            pass
+    return gone
+
+
+def _lockfile_acquire(lock_path, wait):
+    """Open + exclusively lock a lock file (fcntl.flock / msvcrt.locking). The OS drops the lock if the
+    process dies, so a crash can never leave a stale lock behind. Returns the fd, or None on timeout."""
+    _ensure_safe_dir(os.path.dirname(lock_path))
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.02)
+
+
+def _lockfile_release(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+class store_lock:
+    """Exclusive lock on one store file, across threads AND processes, re-entrant within a thread.
+    Waits up to STORE_LOCK_WAIT seconds for another process; after that it goes ahead unlocked rather
+    than hang the app (a lock that can't be had at all - a read-only folder - is rarer than a busy one)."""
+
+    def __init__(self, path):
+        self.key = os.path.abspath(path)
+        with _STORE_LOCKS_GUARD:
+            self.slot = _STORE_LOCKS.setdefault(self.key, [threading.RLock(), 0, None])
+
+    def __enter__(self):
+        slot = self.slot
+        slot[0].acquire()
+        slot[1] += 1
+        if slot[1] == 1:
+            try:
+                lock_path = os.path.join(_safe_dir(self.key), os.path.basename(self.key) + ".lock")
+                slot[2] = _lockfile_acquire(lock_path, STORE_LOCK_WAIT)
+            except OSError:
+                slot[2] = None
+        return self
+
+    def __exit__(self, *exc):
+        slot = self.slot
+        try:
+            slot[1] -= 1
+            if slot[1] == 0 and slot[2] is not None:
+                fd, slot[2] = slot[2], None
+                _lockfile_release(fd)
+        finally:
+            slot[0].release()
+        return False
+
+
+def update_json(path, default, fn, private=True):
+    """Read-modify-write one store file under store_lock: fn(data) changes `data` in place. The file is
+    rewritten (durably, with a backup) only if something actually changed. Returns the updated data."""
+    with store_lock(path):
+        if _read_json_file(path)[1] == "error":
+            # exists but can't be read (permissions, e.g. once created by an elevated run): refuse rather
+            # than replace contents nobody could check - the caller reports it, nothing is destroyed
+            raise OSError(f"cannot read {path}; not overwriting it")
+        data = durable_read_json(path, default)
+        before = json.dumps(data, sort_keys=True)
+        fn(data)
+        if json.dumps(data, sort_keys=True) != before:
+            durable_write_json(path, data, private=private)
+        return data
+
+
+def _load_json(path, default):
+    return durable_read_json(path, default)
 
 
 def _save_json_atomic(path, data):
-    """Write as temp-file-then-rename, same all-or-nothing pattern as load_oui()'s cache refresh - a
-    crash or a concurrent write from another tab/process must never truncate the file that was already
-    there. The temp name includes the pid so two processes writing at once never collide on it."""
-    folder = os.path.dirname(path) or "."
-    os.makedirs(folder, exist_ok=True)
-    tmp = os.path.join(folder, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    """Kept for the callers that write a whole store at once - durable, backed-up, owner-only."""
+    with store_lock(path):
+        durable_write_json(path, data)
 
 
 # ===================================================================== action audit log
@@ -3457,6 +6782,328 @@ def _save_json_atomic(path, data):
 # accountability trail. Every one of those actions is recorded here - who ran it, when, the exact command,
 # and whether it worked - as an append-only JSON-lines file. It records what NetScout DID (state changes),
 # never what it merely read (scans), and a failed audit write never breaks the action it was recording.
+# =====================================================================================================
+# NetScout 2.0 — SECURITY CORE (Phase 1)
+# A structured, deduplicated pipeline that every detector (Guardian, Security Audit, vulnerability
+# scanning, network monitoring) can feed, plus the authorization and scan-scope gates the platform
+# checks before any sensitive or network-touching operation. Pure standard library.
+# =====================================================================================================
+
+SECURITY_FINDINGS_FILE = os.path.join(os.path.expanduser("~"), ".netscout_findings.json")
+SECURITY_CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".netscout_security.json")
+
+# severity = how bad it is IF real; confidence = how sure we are it IS real. They are independent on
+# purpose (spec §4): a finding can be HIGH severity but LOW confidence (suspected), which must never be
+# shown as a confirmed high. Confidence tiers map to the spec's confirmed/suspected/unverified wording.
+SEVERITY_LEVELS = ("info", "low", "medium", "high", "critical")
+FINDING_STATUSES = ("open", "acknowledged", "resolved", "suppressed")
+
+
+def _sev_rank(s):
+    try:
+        return SEVERITY_LEVELS.index(str(s).lower())
+    except ValueError:
+        return 1                      # unknown -> treat as "low", never silently "critical"
+
+
+def confidence_tier(confidence):
+    """The spec's words for a confidence number, so the UI never calls a guess 'confirmed'."""
+    c = max(0, min(100, int(confidence)))
+    return "confirmed" if c >= 90 else "suspected" if c >= 60 else "unverified" if c >= 30 else "informational"
+
+
+class Finding:
+    """One structured security finding. Its identity (`id`) is derived from category+asset+title, so the
+    same issue seen on the same asset across many scans is ONE finding that updates, never a duplicate."""
+    __slots__ = ("category", "title", "asset", "severity", "confidence", "description", "evidence",
+                 "source", "status", "remediation", "first_seen", "last_seen", "id")
+
+    def __init__(self, category, title, asset, severity="medium", confidence=50, description="",
+                 evidence=None, source="", status="open", remediation="", first_seen=None, last_seen=None,
+                 id=None):
+        self.category = str(category)
+        self.title = str(title)
+        self.asset = str(asset)
+        self.severity = str(severity).lower() if str(severity).lower() in SEVERITY_LEVELS else "medium"
+        self.confidence = max(0, min(100, int(confidence)))
+        self.description = str(description)
+        self.evidence = list(evidence or [])
+        self.source = str(source)
+        self.status = status if status in FINDING_STATUSES else "open"
+        self.remediation = str(remediation)
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        self.first_seen = first_seen or now
+        self.last_seen = last_seen or now
+        self.id = id or self._make_id()
+
+    def _make_id(self):
+        key = f"{self.category}|{self.asset}|{self.title}".lower()
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+    def to_dict(self):
+        return {k: getattr(self, k) for k in self.__slots__}
+
+    @classmethod
+    def from_dict(cls, d):
+        d = dict(d)
+        d.pop("id", None)                             # recomputed, but passed back for stability
+        f = cls(**{k: v for k, v in d.items() if k in cls.__slots__ and k != "id"})
+        if d.get("category") is not None:
+            f.id = cls.__dict__["_make_id"](f)
+        return f
+
+    @property
+    def tier(self):
+        return confidence_tier(self.confidence)
+
+
+class SecurityEventManager:
+    """The central store the whole Security Edition hangs off. Detectors hand it Findings; it deduplicates
+    (same id = update last_seen + merge evidence, never a second copy), persists durably, answers queries,
+    tracks status changes (each one audited + hash-sealed), and does light correlation by asset."""
+
+    def __init__(self, path=None):
+        self.path = path or SECURITY_FINDINGS_FILE
+        self._by_id = {}
+        self.load()
+
+    def load(self):
+        data = _load_json(self.path, {}) or {}
+        self._by_id = {k: v for k, v in data.items() if isinstance(v, dict)}
+
+    def save(self):
+        try:
+            durable_write_json(self.path, self._by_id, private=True)
+            return True
+        except OSError:
+            return False
+
+    def ingest(self, finding):
+        """Add a finding, or fold a repeat observation into the existing one. Returns (record, is_new)."""
+        rec = finding.to_dict() if isinstance(finding, Finding) else dict(finding)
+        fid = rec.get("id") or Finding(**{k: rec[k] for k in ("category", "title", "asset") if k in rec}).id
+        rec["id"] = fid
+        prior = self._by_id.get(fid)
+        if prior is None:
+            self._by_id[fid] = rec
+            self.save()
+            return rec, True
+        # repeat observation: keep the first_seen, move last_seen forward, union the evidence, and take the
+        # HIGHER confidence (more evidence = more sure). A resolved finding seen again reopens; a suppressed
+        # (false-positive) one stays suppressed.
+        prior["last_seen"] = rec.get("last_seen") or datetime.datetime.now().isoformat(timespec="seconds")
+        ev = prior.get("evidence") or []
+        for e in rec.get("evidence") or []:
+            if e not in ev:
+                ev.append(e)
+        prior["evidence"] = ev[:50]
+        prior["confidence"] = max(int(prior.get("confidence", 0)), int(rec.get("confidence", 0)))
+        if prior.get("status") == "resolved":
+            prior["status"] = "open"
+        self.save()
+        return prior, False
+
+    def ingest_many(self, findings):
+        n_new = 0
+        for f in findings:
+            _, is_new = self.ingest(f)
+            n_new += is_new
+        return n_new
+
+    def get(self, fid):
+        return self._by_id.get(fid)
+
+    def all(self):
+        return list(self._by_id.values())
+
+    def query(self, severity_min=None, status=None, asset=None, category=None, source=None):
+        out = []
+        floor = _sev_rank(severity_min) if severity_min else -1
+        for r in self._by_id.values():
+            if severity_min and _sev_rank(r.get("severity")) < floor:
+                continue
+            if status and r.get("status") != status:
+                continue
+            if asset and r.get("asset") != asset:
+                continue
+            if category and r.get("category") != category:
+                continue
+            if source and r.get("source") != source:
+                continue
+            out.append(r)
+        out.sort(key=lambda r: (-_sev_rank(r.get("severity")), -int(r.get("confidence", 0)), r.get("asset", "")))
+        return out
+
+    def set_status(self, fid, status, note="", actor_role=None):
+        """Acknowledge / resolve / suppress a finding. The change is an administrative action, so it's written
+        to the hash-sealed audit log. Returns (ok, message)."""
+        if status not in FINDING_STATUSES:
+            return False, f"unknown status {status!r}"
+        r = self._by_id.get(fid)
+        if not r:
+            return False, "no such finding"
+        old = r.get("status")
+        r["status"] = status
+        r.setdefault("history", []).append({"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                                            "change": f"{old} -> {status}", "note": (note or "")[:200]})
+        self.save()
+        audit_log("finding status", target=r.get("asset", ""), method="security",
+                  command=f"{fid} {old} -> {status}", ok=True, detail=(note or "")[:200])
+        return True, f"{fid}: {old} -> {status}"
+
+    VERDICTS = ("confirmed", "false_positive", "not_applicable", "resolved")
+
+    def verify(self, fid, verdict, note=""):
+        """An administrator's verdict on a finding - the only way anything becomes CONFIRMED (spec §5):
+        'confirmed' (raises confidence to 95, stays open), 'false_positive' / 'not_applicable' (suppressed,
+        with the reason kept - e.g. 'vendor back-ported the fix'), or 'resolved' (fixed; it reopens if the
+        issue is seen again). Each verdict joins the finding's history and the sealed audit log."""
+        r = self._by_id.get(fid)
+        if not r or verdict not in self.VERDICTS:
+            return False, "no such finding" if not r else f"unknown verdict {verdict!r}"
+        if verdict == "confirmed":
+            r["confidence"] = max(int(r.get("confidence", 0)), 95)
+            r.setdefault("history", []).append({"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                                                "change": "verified: confirmed", "note": (note or "")[:200]})
+            self.save()
+            audit_log("finding verified", target=r.get("asset", ""), method="security",
+                      command=f"{fid} confirmed", ok=True, detail=(note or "")[:200])
+            return True, f"{fid}: confirmed"
+        r["verdict"] = verdict
+        return self.set_status(fid, "resolved" if verdict == "resolved" else "suppressed",
+                               note=(verdict.replace("_", " ") + (": " + note if note else "")))
+
+    def summary(self):
+        """Counts by severity and by status, for the Security Overview."""
+        by_sev = {s: 0 for s in SEVERITY_LEVELS}
+        by_status = {s: 0 for s in FINDING_STATUSES}
+        for r in self._by_id.values():
+            by_sev[r.get("severity", "medium")] = by_sev.get(r.get("severity", "medium"), 0) + 1
+            by_status[r.get("status", "open")] = by_status.get(r.get("status", "open"), 0) + 1
+        return {"total": len(self._by_id), "by_severity": by_sev, "by_status": by_status}
+
+    def correlate(self, open_only=True):
+        """Light correlation: group findings by asset (a device with several findings is one story). A
+        precursor to the Phase 3 Incident Center. Returns [{asset, count, max_severity, finding_ids}], worst
+        first."""
+        groups = {}
+        for r in self._by_id.values():
+            if open_only and r.get("status") in ("resolved", "suppressed"):
+                continue
+            groups.setdefault(r.get("asset", "?"), []).append(r)
+        out = [{"asset": a, "count": len(rs), "max_severity": max(rs, key=lambda x: _sev_rank(x.get("severity")))["severity"],
+                "finding_ids": [x["id"] for x in rs]} for a, rs in groups.items()]
+        out.sort(key=lambda g: (-_sev_rank(g["max_severity"]), -g["count"]))
+        return out
+
+
+class AuthorizationManager:
+    """Privilege separation for sensitive operations: viewer (read-only), operator (scan, acknowledge),
+    admin (power/containment/config). Every sensitive action checks `require()` first, and a denial is
+    audited.
+
+    Honest scope: on a single-user desktop this is a least-privilege / safe-mode control and an enforced,
+    audited gate - it stops accidental destructive actions and is the hook for real role-based access
+    control later. It is NOT multi-user authentication; a determined local user can raise their own role,
+    because that needs OS-level accounts NetScout doesn't manage. The gate's value is enforcement + audit,
+    not keeping a secret from the person running it."""
+    RANKS = {"viewer": 0, "operator": 1, "admin": 2}
+    # the minimum role each kind of sensitive action needs
+    ACTION_ROLE = {"scan": "operator", "acknowledge": "operator", "power": "admin", "containment": "admin",
+                   "config": "admin", "credential": "admin", "snmp_write": "admin"}
+
+    def __init__(self, path=None):
+        self.path = path or SECURITY_CONFIG_FILE
+        cfg = _load_json(self.path, {}) or {}
+        self._role = cfg.get("role") if cfg.get("role") in self.RANKS else "admin"
+
+    def role(self):
+        return self._role
+
+    def set_role(self, role):
+        if role not in self.RANKS:
+            return False
+        self._role = role
+        cfg = _load_json(self.path, {}) or {}
+        cfg["role"] = role
+        try:
+            durable_write_json(self.path, cfg, private=True)
+        except OSError:
+            pass
+        audit_log("set role", method="security", command=role, ok=True)
+        return True
+
+    def allows(self, min_role):
+        return self.RANKS.get(self._role, 0) >= self.RANKS.get(min_role, 99)
+
+    def require(self, action):
+        """(ok, reason) for a named sensitive action. A denial is audited so an attempt under too low a role
+        is on record."""
+        need = self.ACTION_ROLE.get(action, "admin")
+        if self.allows(need):
+            return True, ""
+        reason = f"'{action}' needs the {need} role; current role is {self._role}."
+        audit_log("denied", method="security", command=action, ok=False, detail=reason)
+        return False, reason
+
+
+class ScanScopeManager:
+    """Explicit authorization boundaries for what NetScout may scan or act on (spec §3B/§9): a list of
+    allowed networks (CIDRs). With no explicit scope it defaults to 'your own subnet(s) only' - NetScout
+    never reaches outside the network you're on unless you deliberately widen the scope. An out-of-scope
+    target is refused, which is what keeps scanning on networks you're authorized for."""
+
+    def __init__(self, path=None):
+        self.path = path or SECURITY_CONFIG_FILE
+        cfg = _load_json(self.path, {}) or {}
+        self._scopes = [s for s in (cfg.get("scopes") or []) if self._valid(s)]
+
+    @staticmethod
+    def _valid(cidr):
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    def scopes(self):
+        return list(self._scopes)
+
+    def set_scopes(self, cidrs):
+        good = [str(ipaddress.ip_network(c, strict=False)) for c in cidrs if self._valid(c)]
+        self._scopes = good
+        cfg = _load_json(self.path, {}) or {}
+        cfg["scopes"] = good
+        try:
+            durable_write_json(self.path, cfg, private=True)
+        except OSError:
+            pass
+        audit_log("set scan scope", method="security", command=", ".join(good) or "(auto: local subnet)", ok=True)
+        return good
+
+    def in_scope(self, ip, local_networks=()):
+        """True if `ip` may be assessed: inside an explicit scope, or - when no scope is set - inside one of
+        the machine's own local networks (auto)."""
+        try:
+            addr = ipaddress.ip_address(str(ip).split("%")[0])
+        except ValueError:
+            return False
+        nets = self._scopes or [str(n) for n in local_networks]
+        for n in nets:
+            try:
+                if addr in ipaddress.ip_network(n, strict=False):
+                    return True
+            except (ValueError, TypeError):
+                continue
+        return False
+
+    def check(self, ip, local_networks=()):
+        if self.in_scope(ip, local_networks):
+            return True, ""
+        where = "the authorized scope" if self._scopes else "your own network(s)"
+        return False, f"{ip} is outside {where} - add it to the scan scope to assess it."
+
+
 def _audit_actor():
     try:
         user = getpass.getuser()
@@ -3470,16 +7117,78 @@ def _audit_actor():
 
 
 def _audit_rotate_if_big():
-    """Keep only the most recent half once the log passes its size cap, so a long-lived install's audit
-    trail stays bounded without ever losing the recent, relevant entries."""
+    """Once the log passes its size cap, the whole file becomes <log>.1 (replacing the previous .1) in a
+    single atomic rename and a fresh log starts - bounded at about twice the cap, and unlike rewriting
+    the file in place, a crash mid-rotation can't cut the trail short. audit_entries() reads both."""
     try:
         if os.path.exists(AUDIT_FILE) and os.path.getsize(AUDIT_FILE) > AUDIT_MAX_BYTES:
-            with open(AUDIT_FILE, encoding="utf-8") as f:
-                lines = f.readlines()
-            with open(AUDIT_FILE, "w", encoding="utf-8") as f:
-                f.writelines(lines[len(lines) // 2:])
+            _replace_retry(AUDIT_FILE, AUDIT_FILE + ".1")
+            _fsync_dir(os.path.dirname(os.path.abspath(AUDIT_FILE)))
     except Exception:
         pass
+
+
+_AUDIT_CORE = ("ts", "actor", "action", "target", "method", "command", "ok", "detail")
+
+
+def _audit_hash(core, prev):
+    """The SHA-256 seal for one record: binds its exact contents to the hash of the record before it, so any
+    edit, insertion or deletion anywhere in the chain is detectable. Pure stdlib."""
+    body = json.dumps({k: core.get(k) for k in _AUDIT_CORE}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256((prev + "|" + body).encode("utf-8")).hexdigest()
+
+
+def _audit_last_hash():
+    """The seal of the most recent record (to chain the next one onto), or '' if the log is empty or its last
+    record predates sealing. Reads only the tail, so an append stays cheap."""
+    for path in (AUDIT_FILE, AUDIT_FILE + ".1"):
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                if not size:
+                    continue
+                f.seek(max(0, size - 8192))
+                tail = f.read().decode("utf-8", "replace").splitlines()
+            for line in reversed(tail):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    return str(rec.get("h", ""))
+        except OSError:
+            continue
+    return ""
+
+
+def audit_verify(limit=1000000):
+    """Check the audit log's hash chain. Returns (ok, message, sealed_count, legacy_count). Records written
+    before 2.0 carry no seal; they're reported as 'older, unsealed' but are not failures. Any tampering with a
+    sealed record - a changed field, a removed or inserted line - breaks the chain and is pinpointed."""
+    entries = list(reversed(audit_entries(limit)))      # oldest -> newest
+    prev_h, checked, legacy, sealing = "", 0, 0, False
+    for i, rec in enumerate(entries, 1):
+        h = str(rec.get("h", ""))
+        if not h:
+            if sealing:
+                return False, f"record #{i} has no seal - the chain was cut or a line removed here.", checked, legacy
+            legacy += 1
+            continue
+        if _audit_hash(rec, str(rec.get("prev", ""))) != h:
+            return False, (f"record #{i} ({rec.get('ts', '?')} \"{rec.get('action', '?')}\") was ALTERED - "
+                           "its contents no longer match its seal."), checked, legacy
+        # link each record to the one before it - but not the first one we can see: its predecessor may have
+        # been rotated out of the log legitimately, so its 'prev' points at a record no longer on disk
+        if sealing and str(rec.get("prev", "")) != prev_h:
+            return False, f"record #{i} doesn't link to the record before it - one was inserted or deleted.", checked, legacy
+        prev_h, checked, sealing = h, checked + 1, True
+    msg = f"Audit log intact: {checked} sealed record(s), chain unbroken"
+    msg += f" ({legacy} older unsealed record(s) before sealing began)." if legacy else "."
+    return True, msg, checked, legacy
 
 
 def audit_log(action, target="", method="", command="", ok=None, detail=""):
@@ -3491,9 +7200,22 @@ def audit_log(action, target="", method="", command="", ok=None, detail=""):
         entry = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "actor": _audit_actor(),
                  "action": str(action), "target": str(target), "method": str(method),
                  "command": command[:500], "ok": ok, "detail": str(detail)[:300]}
-        _audit_rotate_if_big()
-        with open(AUDIT_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with store_lock(AUDIT_FILE):
+            _audit_rotate_if_big()
+            # seal this record onto the previous one's hash (tamper-evidence); done under the lock so the
+            # chain can't fork when two processes write at once
+            entry["prev"] = _audit_last_hash()
+            entry["h"] = _audit_hash(entry, entry["prev"])
+            line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+            # one write() of the whole line on an O_APPEND descriptor, then fsync: the record is complete
+            # and on disk before the action it describes is reported done - and never interleaved with
+            # another process's line
+            fd = os.open(AUDIT_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+            try:
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         try:
             os.chmod(AUDIT_FILE, 0o600)   # cheap, no subprocess; home-dir perms already cover Windows
         except OSError:
@@ -3506,17 +7228,24 @@ def audit_entries(limit=1000):
     """The audit log as a list of dicts, NEWEST FIRST (at most `limit`). Malformed lines are skipped so a
     half-written final line never breaks the reader."""
     out = []
-    try:
-        with open(AUDIT_FILE, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
-    except OSError:
+    found = False
+    for path in (AUDIT_FILE + ".1", AUDIT_FILE):         # the rotated part first: oldest to newest
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                found = True
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict):
+                        out.append(rec)
+        except OSError:
+            continue
+    if not found:
         return []
     out.reverse()
     return out[:max(0, limit)]
@@ -3569,21 +7298,618 @@ def profile_put(name, networks, ports=True, dtype="ALL"):
         nets = parse_networks(networks)
     except ValueError as e:
         return False, str(e)
-    profs = profiles_load()
-    profs[name] = {"networks": networks.strip(), "ports": bool(ports), "type": (dtype or "ALL"),
-                   "count": sum(n.num_addresses for n in nets)}
-    profiles_save(profs)
+    rec = {"networks": networks.strip(), "ports": bool(ports), "type": (dtype or "ALL"),
+           "count": sum(n.num_addresses for n in nets)}
+    update_json(PROFILES_FILE, {}, lambda profs: profs.__setitem__(name, rec))
     return True, f"Saved profile '{name}' ({len(nets)} network(s))."
 
 
 def profile_delete(name):
     """Remove one profile. Returns True if it existed."""
-    profs = profiles_load()
-    if name in profs:
-        del profs[name]
-        profiles_save(profs)
-        return True
-    return False
+    existed = []
+    update_json(PROFILES_FILE, {}, lambda profs: existed.append(profs.pop(name, None) is not None))
+    return bool(existed and existed[0])
+
+
+# ===================================================================== asset inventory (SQLite)
+# The durable memory of the network: every device ever seen, with a stable identity, its history and the
+# per-scan summary the dashboard draws trends from. Stdlib sqlite3 - still zero dependencies.
+#
+# This section is the first FULLY TYPE-HINTED module of the engine and is written as a self-contained unit
+# (its own constants, schema, connection helper and public API, touching the rest of the engine only through
+# _DEV_RISK_RANK). It is the template for splitting the engine into a package: it could move to its own file
+# unchanged.
+#
+# Concurrency: a scan records from a worker thread while the GUI reads on the main thread, so every call
+# opens its own short-lived connection (sqlite connections are not shared across threads) with a busy
+# timeout, in WAL mode so readers never block the writer. Every public function is best-effort and never
+# raises: the inventory must never break a scan or a window.
+_INV_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS devices (
+    key        TEXT PRIMARY KEY,
+    mac        TEXT DEFAULT '',
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL,
+    times_seen INTEGER NOT NULL DEFAULT 1,
+    last_ip    TEXT DEFAULT '',
+    last_site  TEXT DEFAULT '',
+    label      TEXT DEFAULT '',
+    vendor     TEXT DEFAULT '',
+    type       TEXT DEFAULT '',
+    last_risk  TEXT DEFAULT '',
+    owner      TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sightings (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    key    TEXT NOT NULL,
+    ts     TEXT NOT NULL,
+    ip     TEXT DEFAULT '',
+    site   TEXT DEFAULT '',
+    risk   TEXT DEFAULT '',
+    online INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS scans (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       TEXT NOT NULL,
+    devices  INTEGER NOT NULL DEFAULT 0,
+    online   INTEGER NOT NULL DEFAULT 0,
+    grade    TEXT DEFAULT '',
+    critical INTEGER NOT NULL DEFAULT 0,
+    high     INTEGER NOT NULL DEFAULT 0,
+    medium   INTEGER NOT NULL DEFAULT 0,
+    low      INTEGER NOT NULL DEFAULT 0,
+    site     TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_sightings_key ON sightings(key);
+CREATE INDEX IF NOT EXISTS ix_sightings_ts  ON sightings(ts);
+CREATE INDEX IF NOT EXISTS ix_scans_ts      ON scans(ts);
+"""
+INVENTORY_SIGHTINGS_KEEP: int = 200_000     # history rows kept; the oldest are pruned beyond this
+INV_COLUMNS: List[str] = ["label", "last_ip", "mac", "vendor", "type", "last_site", "owner",
+                          "first_seen", "last_seen", "times_seen", "last_risk"]
+
+
+INV_BACKUPS_KEEP: int = 4                   # verified inventory snapshots kept in the safe folder
+INV_BACKUP_EVERY: float = 3600.0            # refresh the newest snapshot at most once an hour
+_INV_CHECKED: Dict[str, str] = {}            # db path -> the day it was last integrity-checked this run
+_INV_SNAPPED: Dict[str, bool] = {}           # db path -> a snapshot was taken after a write this run
+_INV_GUARD = threading.Lock()
+INV_EVENTS: List[Dict[str, str]] = []        # repairs made this session - store_events() lists them too
+
+
+def _inv_safe_dir() -> str:
+    """The private '.netscout_safe' folder beside the database (the JSON stores use the same one)."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(INVENTORY_DB)), ".netscout_safe")
+    if not os.path.isdir(folder):
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        if os.name == "nt":
+            try:
+                import ctypes
+                getattr(ctypes, "windll").kernel32.SetFileAttributesW(folder, 0x2)   # hidden
+            except Exception:
+                pass
+    return folder
+
+
+def _inv_replace(src: str, dst: str) -> None:
+    """Atomic rename, retried briefly on Windows (a virus scanner holding the file open), then the folder
+    entry synced so the rename survives a power cut."""
+    for i in range(40):
+        try:
+            os.replace(src, dst)
+            break
+        except PermissionError:
+            if os.name != "nt" or i == 39:
+                raise
+            time.sleep(0.025)
+    if os.name != "nt":
+        try:
+            fd = os.open(os.path.dirname(os.path.abspath(dst)) or ".", os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def _inv_copy(src: str, dst: str) -> None:
+    """Durable file copy: temp file, fsync, atomic rename. The old dst is untouched on any failure."""
+    tmp = f"{dst}.{os.getpid()}.tmp"
+    try:
+        shutil.copyfile(src, tmp)
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        _inv_replace(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _inv_event(event: str, detail: str) -> None:
+    INV_EVENTS.append({"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                       "file": os.path.basename(INVENTORY_DB), "event": event, "detail": detail[:200]})
+    del INV_EVENTS[:-20]
+
+
+def _inv_is_corrupt(e: BaseException) -> bool:
+    """True for SQLite's 'this file is damaged' errors - NOT for a busy/locked or unwritable database,
+    which are passing conditions and must never trigger a repair."""
+    msg = str(e).lower()
+    return isinstance(e, sqlite3.DatabaseError) and ("malformed" in msg or "not a database" in msg)
+
+
+# ---- versioned schema migrations (backup first) - also used by the flow history ----
+def db_migrate(conn: sqlite3.Connection, path: str, steps: Dict[int, Any], name: str = "database") -> Dict[str, Any]:
+    """Bring an SQLite database up to the newest schema version. `steps` maps a TARGET version to a function
+    f(conn) that upgrades from the version before it. Before the first step runs, the database is copied with
+    SQLite's own online backup to '<path>.pre-v<N>.bak'; every step runs in a transaction and the version is
+    only advanced when the step succeeded. Returns {"from", "to", "backup", "error"}."""
+    cur: int = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    target: int = max(steps) if steps else cur
+    out: Dict[str, Any] = {"from": cur, "to": cur, "backup": "", "error": ""}
+    if cur >= target:
+        return out
+    has_data = bool(conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0])
+    if has_data and path and path != ":memory:":
+        bak = f"{path}.pre-v{target}.bak"
+        try:
+            dst = sqlite3.connect(bak)
+            with dst:
+                conn.backup(dst)
+            dst.close()
+            out["backup"] = bak
+        except sqlite3.Error as e:
+            out["error"] = f"backup before migrating {name} failed ({e}) - not migrated"
+            return out
+    for v in sorted(k for k in steps if k > cur):
+        # an EXPLICIT transaction: Python's sqlite3 opens one implicitly only for INSERT/UPDATE/DELETE, so a
+        # CREATE / ALTER in a step would otherwise commit on its own and survive a failure half-way (4.0 fix)
+        if conn.in_transaction:
+            conn.commit()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            steps[v](conn)
+            conn.execute(f"PRAGMA user_version = {int(v)}")
+            conn.commit()
+            out["to"] = v
+        except sqlite3.Error as e:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            out["error"] = f"{name} migration to v{v} failed ({e}); the backup is {out['backup'] or 'not needed'}"
+            break
+    return out
+
+
+def _cols(conn: sqlite3.Connection, table: str) -> List[str]:
+    return [str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def _inv_v1(conn: sqlite3.Connection) -> None:
+    """v0 -> v1: the 1.6.0 inventory layout becomes 'version 1' - an owner column is ensured (very early
+    1.6.0 pre-release files lacked it); data is untouched."""
+    if "owner" not in _cols(conn, "devices"):
+        conn.execute("ALTER TABLE devices ADD COLUMN owner TEXT DEFAULT ''")
+
+
+INVENTORY_MIGRATIONS: Dict[int, Any] = {1: _inv_v1}
+
+
+def _inv_open_raw() -> sqlite3.Connection:
+    conn = sqlite3.connect(INVENTORY_DB, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError as e:
+            if _inv_is_corrupt(e):
+                raise
+            # e.g. a filesystem without WAL support - the default journal mode is fine
+        # FULL: a commit is on the disk before it returns, so a power cut right after a scan can't take
+        # that scan back out of the history (WAL's default NORMAL may lose the last commits)
+        conn.execute("PRAGMA synchronous=FULL")
+        fresh = not conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        if fresh:
+            conn.executescript(_INV_SCHEMA)
+            conn.execute(f"PRAGMA user_version = {max(INVENTORY_MIGRATIONS)}")
+        elif conn.execute("PRAGMA user_version").fetchone()[0] < max(INVENTORY_MIGRATIONS):
+            r = db_migrate(conn, INVENTORY_DB, INVENTORY_MIGRATIONS, "asset inventory")   # backs up first
+            if r["error"]:
+                raise sqlite3.OperationalError(r["error"])
+        conn.executescript(_INV_SCHEMA)                 # new tables / indexes of this version, if any
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _inv_backup_paths() -> List[str]:
+    """This inventory's daily backups, newest first."""
+    folder = _inv_safe_dir()
+    rx = re.compile(re.escape(os.path.basename(INVENTORY_DB)) + r"\.bak-\d{8}(-\d{6})?$")
+    try:
+        names = sorted(n for n in os.listdir(folder) if rx.match(n))
+    except OSError:
+        return []
+    return [os.path.join(folder, n) for n in reversed(names)]
+
+
+def _inv_backup(conn: sqlite3.Connection, force: bool = False) -> None:
+    """A snapshot via SQLite's online backup API - consistent even while another window writes - taken when
+    the newest one is over INV_BACKUP_EVERY old (or force). It is integrity-checked before it may replace
+    anything: a snapshot that fails its own quick_check is thrown away and the older good ones stay. Only
+    the newest INV_BACKUPS_KEEP are kept."""
+    have = _inv_backup_paths()
+    if have and not force:
+        try:
+            if time.time() - os.path.getmtime(have[0]) < INV_BACKUP_EVERY:
+                return
+        except OSError:
+            pass
+    folder = _inv_safe_dir()
+    dst = os.path.join(folder, os.path.basename(INVENTORY_DB) + ".bak-"
+                       + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    tmp = f"{dst}.{os.getpid()}.tmp"
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    try:
+        out = sqlite3.connect(tmp)
+        try:
+            conn.backup(out)
+            out.execute("PRAGMA journal_mode=DELETE")   # the copy inherits WAL; a snapshot must be one file
+        finally:
+            out.close()
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        if not _inv_backup_ok(tmp):
+            raise sqlite3.DatabaseError("snapshot failed its integrity check - kept the older ones")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        _inv_replace(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    for old in _inv_backup_paths()[INV_BACKUPS_KEEP:]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
+def _inv_backup_ok(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            if f.read(16) != b"SQLite format 3\x00":   # an empty or foreign file is no backup
+                return False
+        c = sqlite3.connect(path)
+        try:
+            row = c.execute("PRAGMA quick_check").fetchone()
+        finally:
+            c.close()
+        return bool(row) and str(row[0]).lower() == "ok"
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def _inv_recover(detail: str = "") -> None:
+    """Move a damaged inventory (with its -wal/-shm, which belong to it) into the safe folder and put the
+    newest backup that passes its own integrity check in its place. With no good backup the inventory
+    starts empty. The damaged copy is always kept for a manual rescue. Raises if the file can't be moved
+    (another program holds it) - the caller then fails exactly as it would have without the repair."""
+    folder = _inv_safe_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = os.path.join(folder, f"{os.path.basename(INVENTORY_DB)}.corrupt-{stamp}-{os.getpid()}")
+    n = 1
+    while os.path.exists(kept):
+        n += 1
+        kept = os.path.join(folder, f"{os.path.basename(INVENTORY_DB)}.corrupt-{stamp}-{os.getpid()}-{n}")
+    _inv_replace(INVENTORY_DB, kept)
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(INVENTORY_DB + suffix):
+            try:
+                _inv_replace(INVENTORY_DB + suffix, kept + suffix)
+            except OSError:
+                try:
+                    os.remove(INVENTORY_DB + suffix)
+                except OSError:
+                    pass
+    for bak in _inv_backup_paths():
+        if _inv_backup_ok(bak):
+            _inv_copy(bak, INVENTORY_DB)
+            _inv_event("restored from backup",
+                       f"{os.path.basename(bak)} restored; damaged copy kept ({detail[:80]})")
+            return
+    _inv_event("damaged, started fresh", f"no intact backup; damaged copy kept ({detail[:80]})")
+
+
+def _inv_conn() -> sqlite3.Connection:
+    """A fresh connection to the inventory, schema ensured (idempotent). Caller closes it.
+
+    Once a day per run it also proves the database is intact (PRAGMA quick_check) and takes a backup. A
+    database that turns out to be damaged is moved aside and the newest good backup restored, so a bad
+    sector or a killed process can never take the whole asset history with it."""
+    folder = os.path.dirname(INVENTORY_DB)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    try:
+        conn = _inv_open_raw()
+    except sqlite3.DatabaseError as e:
+        if not _inv_is_corrupt(e):
+            raise
+        _inv_recover(str(e))
+        conn = _inv_open_raw()
+    try:
+        os.chmod(INVENTORY_DB, 0o600)        # it names devices, owners and addresses - keep it private
+    except OSError:
+        pass
+    today = datetime.date.today().isoformat()
+    if _INV_CHECKED.get(INVENTORY_DB) != today:
+        with _INV_GUARD:
+            if _INV_CHECKED.get(INVENTORY_DB) != today:
+                _INV_CHECKED[INVENTORY_DB] = today   # first: a check that fails must not rerun on every call
+                conn = _inv_daily_check(conn)
+    return conn
+
+
+def _inv_daily_check(conn: sqlite3.Connection) -> sqlite3.Connection:
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        ok, detail = bool(row) and str(row[0]).lower() == "ok", (str(row[0]) if row else "no answer")
+    except sqlite3.DatabaseError as e:
+        if not _inv_is_corrupt(e):
+            return conn                      # busy right now: check again on the next run
+        ok, detail = False, str(e)
+    if not ok:
+        conn.close()
+        _inv_recover(detail)
+        return _inv_open_raw()
+    if not _inv_backup_paths():
+        try:
+            _inv_backup(conn)                # an install that has never been snapshotted gets one now
+        except (OSError, sqlite3.Error):
+            pass                             # no space for a backup today: the database itself is fine
+    return conn
+
+
+def inv_key(dev: Dict[str, Any]) -> str:
+    """A device's stable identity: its MAC (normalised aa:bb:cc:dd:ee:ff) when it has a real one, else
+    'ip:<address>'. Keying on the MAC is what makes a device that DHCP moved to a new IP the SAME asset."""
+    raw = re.sub(r"[^0-9a-f]", "", (dev.get("mac") or "").lower())
+    if len(raw) == 12 and raw != "000000000000" and raw != "ffffffffffff":
+        return ":".join(raw[i:i + 2] for i in range(0, 12, 2))
+    return "ip:" + str(dev.get("ip") or "")
+
+
+def _inv_now() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def inventory_record(devs: List[Dict[str, Any]], info: Optional[Dict[str, Any]] = None,
+                     grade: Optional[str] = None, when: Optional[str] = None) -> bool:
+    """Fold one scan into the inventory: upsert every device (first/last seen, times seen, latest IP / site /
+    risk / vendor / type - an owner set by hand is never overwritten), append one sighting per device, and
+    add a one-row scan summary (count, online, grade, risk tally) for the dashboard trends. Runs in a single
+    transaction. Returns True on success; never raises."""
+    try:
+        ts = when or _inv_now()
+        default_site = str((info or {}).get("network") or "")
+        tally = {4: 0, 3: 0, 2: 0, 1: 0}
+        online = 0
+        seen_keys = set()
+        conn = _inv_conn()
+        try:
+            with conn:
+                for d in devs or []:
+                    key = inv_key(d)
+                    if key == "ip:" or key in seen_keys:
+                        continue                     # nameless, or the same device twice in one scan
+                    seen_keys.add(key)
+                    risk = str(d.get("risk") or "NONE").upper()
+                    rank = _DEV_RISK_RANK.get(risk, 0)
+                    if rank in tally:
+                        tally[rank] += 1
+                    on = 1 if d.get("alive", True) else 0
+                    online += on
+                    site = str(d.get("site") or default_site)
+                    label = str(d.get("label") or d.get("hostname") or d.get("type") or "")
+                    vals = (ts, str(d.get("ip") or ""), site, label, str(d.get("vendor") or ""),
+                            str(d.get("type") or ""), risk, str(d.get("mac") or ""))
+                    cur = conn.execute(
+                        "UPDATE devices SET last_seen=?, times_seen=times_seen+1, last_ip=?, last_site=?, "
+                        "label=?, vendor=?, type=?, last_risk=?, mac=? WHERE key=?", vals + (key,))
+                    if cur.rowcount == 0:
+                        conn.execute(
+                            "INSERT INTO devices (key, first_seen, last_seen, times_seen, last_ip, last_site, "
+                            "label, vendor, type, last_risk, mac) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                            (key, ts, ts, 1) + vals[1:])
+                    conn.execute("INSERT INTO sightings (key, ts, ip, site, risk, online) VALUES (?,?,?,?,?,?)",
+                                 (key, ts, vals[1], site, risk, on))
+                conn.execute(
+                    "INSERT INTO scans (ts, devices, online, grade, critical, high, medium, low, site) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (ts, len(seen_keys), online, grade or "", tally[4], tally[3], tally[2], tally[1], default_site))
+                # keep history bounded on a long-lived install
+                n = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
+                if n > INVENTORY_SIGHTINGS_KEEP:
+                    conn.execute("DELETE FROM sightings WHERE id IN (SELECT id FROM sightings ORDER BY id "
+                                 "LIMIT ?)", (n - INVENTORY_SIGHTINGS_KEEP,))
+            try:
+                # committed: the first scan recorded in each run is always snapshotted, later ones at
+                # most hourly - so a restore never goes back further than this run's start
+                _inv_backup(conn, force=not _INV_SNAPPED.get(INVENTORY_DB))
+                _INV_SNAPPED[INVENTORY_DB] = True
+            except (OSError, sqlite3.Error):
+                pass
+            return True
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def inventory_list(search: str = "", limit: int = 5000) -> List[Dict[str, Any]]:
+    """Every device ever seen, most recently seen first. `search` filters (case-insensitive) across the
+    name, IP, MAC, vendor, type, owner and site; several words must ALL match."""
+    try:
+        conn = _inv_conn()
+        try:
+            where, args = [], []
+            for word in (search or "").lower().split():
+                like = f"%{word}%"
+                where.append("(lower(label) LIKE ? OR lower(last_ip) LIKE ? OR lower(mac) LIKE ? OR "
+                             "lower(vendor) LIKE ? OR lower(type) LIKE ? OR lower(owner) LIKE ? OR "
+                             "lower(last_site) LIKE ? OR lower(key) LIKE ?)")
+                args += [like] * 8
+            sql = "SELECT * FROM devices" + (" WHERE " + " AND ".join(where) if where else "")
+            sql += " ORDER BY last_seen DESC, label LIMIT ?"
+            return [dict(r) for r in conn.execute(sql, args + [max(1, int(limit))]).fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+def inventory_get(key: str, history: int = 50) -> Optional[Dict[str, Any]]:
+    """One device plus its most recent sightings (newest first), or None."""
+    try:
+        conn = _inv_conn()
+        try:
+            row = conn.execute("SELECT * FROM devices WHERE key=?", (key,)).fetchone()
+            if not row:
+                return None
+            out = dict(row)
+            out["sightings"] = [dict(r) for r in conn.execute(
+                "SELECT ts, ip, site, risk, online FROM sightings WHERE key=? ORDER BY id DESC LIMIT ?",
+                (key, max(1, int(history)))).fetchall()]
+            out["ips"] = [r[0] for r in conn.execute(
+                "SELECT DISTINCT ip FROM sightings WHERE key=? AND ip!='' ORDER BY ip", (key,)).fetchall()]
+            return out
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def inventory_set_owner(key: str, owner: str) -> bool:
+    """Record who a device belongs to (kept across scans; scans never overwrite it)."""
+    try:
+        conn = _inv_conn()
+        try:
+            with conn:
+                cur = conn.execute("UPDATE devices SET owner=? WHERE key=?", ((owner or "").strip()[:120], key))
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def inventory_forget(key: str) -> bool:
+    """Remove a device and its history (e.g. a decommissioned machine)."""
+    try:
+        conn = _inv_conn()
+        try:
+            with conn:
+                conn.execute("DELETE FROM sightings WHERE key=?", (key,))
+                cur = conn.execute("DELETE FROM devices WHERE key=?", (key,))
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def inventory_stats(now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+    """Headline numbers for the dashboard: devices known, seen in the last 24h / 7 days, first seen in the
+    last 7 days, a by-type breakdown, at-risk devices (as of their last sighting) and the latest scan."""
+    empty: Dict[str, Any] = {"total": 0, "seen_24h": 0, "seen_7d": 0, "new_7d": 0, "by_type": [],
+                             "at_risk": 0, "last_scan": None, "scans": 0}
+    try:
+        now = now or datetime.datetime.now()
+        d1 = (now - datetime.timedelta(days=1)).isoformat(timespec="seconds")
+        d7 = (now - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+        conn = _inv_conn()
+        try:
+            def one(sql: str, *a: Any) -> int:
+                return int(conn.execute(sql, a).fetchone()[0])
+
+            last = conn.execute("SELECT * FROM scans ORDER BY ts DESC, id DESC LIMIT 1").fetchone()
+            return {
+                "total": one("SELECT COUNT(*) FROM devices"),
+                "seen_24h": one("SELECT COUNT(*) FROM devices WHERE last_seen>=?", d1),
+                "seen_7d": one("SELECT COUNT(*) FROM devices WHERE last_seen>=?", d7),
+                "new_7d": one("SELECT COUNT(*) FROM devices WHERE first_seen>=?", d7),
+                "at_risk": one("SELECT COUNT(*) FROM devices WHERE last_risk IN ('CRITICAL','HIGH','MEDIUM')"),
+                "scans": one("SELECT COUNT(*) FROM scans"),
+                "by_type": [(r[0] or "Unknown", r[1]) for r in conn.execute(
+                    "SELECT type, COUNT(*) c FROM devices GROUP BY type ORDER BY c DESC, type").fetchall()],
+                "last_scan": dict(last) if last else None,
+            }
+        finally:
+            conn.close()
+    except Exception:
+        return empty
+
+
+def inventory_trends(days: int = 90, limit: int = 120) -> List[Dict[str, Any]]:
+    """The scan-summary series for the dashboard, OLDEST first: one row per scan in the last `days` (the
+    most recent `limit` of them) with ts, devices, online, grade and the risk tally."""
+    try:
+        since = (datetime.datetime.now() - datetime.timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+        conn = _inv_conn()
+        try:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT ts, devices, online, grade, critical, high, medium, low, site FROM scans "
+                "WHERE ts>=? ORDER BY ts DESC, id DESC LIMIT ?", (since, max(1, int(limit)))).fetchall()]
+            rows.reverse()
+            return rows
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+def inventory_csv(rows: List[Dict[str, Any]], notes: Optional[Dict[str, Any]] = None) -> str:
+    """The inventory as CSV (for a spreadsheet or an asset register), including each device's note."""
+    import csv
+    notes = notes or {}
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(INV_COLUMNS + ["note"])
+    for r in rows:
+        note = (notes.get(r.get("key", "")) or {}).get("note", "") if isinstance(notes, dict) else ""
+        w.writerow([r.get(c, "") for c in INV_COLUMNS] + [note])
+    return buf.getvalue()
+
+
+def inventory_lines(rows: List[Dict[str, Any]]) -> List[str]:
+    """A readable inventory listing (the CLI / text view)."""
+    if not rows:
+        return ["ASSET INVENTORY - empty. Run a scan and every device it finds is remembered here."]
+    out = [f"ASSET INVENTORY - {len(rows)} device(s), most recently seen first", "",
+           f"{'NAME':<26}{'LAST IP':<16}{'MAC':<19}{'TYPE':<12}{'OWNER':<16}{'FIRST SEEN':<12}{'LAST SEEN':<12}SEEN"]
+    for r in rows:
+        out.append(f"{str(r.get('label', ''))[:25]:<26}{str(r.get('last_ip', ''))[:15]:<16}"
+                   f"{str(r.get('mac', ''))[:18]:<19}{str(r.get('type', ''))[:11]:<12}"
+                   f"{str(r.get('owner', ''))[:15]:<16}{str(r.get('first_seen', ''))[:10]:<12}"
+                   f"{str(r.get('last_seen', ''))[:10]:<12}{r.get('times_seen', 0)}")
+    return out
 
 
 def load_notes():
@@ -3594,22 +7920,24 @@ def load_notes():
 def set_note(mac, text):
     """Save (or, with an empty text, delete) the note/tag for one MAC. Returns the updated table."""
     mac = norm_mac(mac)
-    notes = load_notes()
     text = (text or "").strip()
-    rec = dict(notes.get(mac) or {})
-    if text:
-        rec.update(note=text, updated=datetime.datetime.now().isoformat(timespec="seconds"))
-        notes[mac] = rec
-    elif rec.get("approved"):
-        # clearing the note must not quietly un-approve the device: those are two separate decisions
-        # about the same MAC, and silently revoking an approval would turn a tidy-up into a security
-        # change nobody asked for. Drop the text, keep the approval.
-        rec.pop("note", None)
-        notes[mac] = rec
-    else:
-        notes.pop(mac, None)
-    _save_json_atomic(NOTES_FILE, notes)
-    return notes
+
+    def change(notes):
+        rec = dict(notes.get(mac) or {})
+        if text:
+            rec.update(note=text, updated=datetime.datetime.now().isoformat(timespec="seconds"))
+            notes[mac] = rec
+        elif rec.get("approved"):
+            # clearing the note must not quietly un-approve the device: those are two separate decisions
+            # about the same MAC, and silently revoking an approval would turn a tidy-up into a security
+            # change nobody asked for. Drop the text, keep the approval.
+            rec.pop("note", None)
+            notes[mac] = rec
+        else:
+            notes.pop(mac, None)
+    # read + change + write under one cross-process lock: two windows tagging two devices at the same
+    # moment both keep their tag (a plain load-then-save would let the second silently drop the first)
+    return update_json(NOTES_FILE, {}, change)
 
 
 def set_approved(mac, approved=True):
@@ -3623,21 +7951,21 @@ def set_approved(mac, approved=True):
     Shares the by-MAC store the notes already use, so an approved device keeps its note and vice versa.
     """
     mac = norm_mac(mac)
-    notes = load_notes()
-    rec = dict(notes.get(mac) or {})
-    if approved:
-        rec["approved"] = True
-        rec["approved_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-        notes[mac] = rec
-    else:
-        rec.pop("approved", None)
-        rec.pop("approved_at", None)
-        if rec.get("note"):
-            notes[mac] = rec          # keep the note behind, it is a separate thing
+
+    def change(notes):
+        rec = dict(notes.get(mac) or {})
+        if approved:
+            rec["approved"] = True
+            rec["approved_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            notes[mac] = rec
         else:
-            notes.pop(mac, None)      # nothing left worth a record
-    _save_json_atomic(NOTES_FILE, notes)
-    return notes
+            rec.pop("approved", None)
+            rec.pop("approved_at", None)
+            if rec.get("note"):
+                notes[mac] = rec          # keep the note behind, it is a separate thing
+            else:
+                notes.pop(mac, None)      # nothing left worth a record
+    return update_json(NOTES_FILE, {}, change)
 
 
 def approved_macs(notes=None):
@@ -3716,7 +8044,7 @@ def _cert_fields(cert, der):
     if out["expires"]:
         try:
             exp = datetime.datetime.strptime(out["expires"], "%b %d %H:%M:%S %Y GMT")
-            out["days_left"] = (exp - datetime.datetime.utcnow()).days
+            out["days_left"] = (exp - datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)).days
         except ValueError:
             pass
     return out
@@ -3878,7 +8206,7 @@ def save_snapshot(devs, label=""):
              "risk": d.get("risk", "")}
             for d in devs]
     risks = sum(1 for s in slim if _dev_risk_rank(s.get("risk")) >= 1)
-    _save_json_atomic(_history_path(stamp), {"stamp": stamp, "label": label, "devices": slim,
+    durable_write_json(_history_path(stamp), backup=False, data={"stamp": stamp, "label": label, "devices": slim,
                                              "device_count": len(slim), "risks": risks})
     snaps = list_snapshots()
     for old in snaps[HISTORY_MAX:]:          # keep the history folder from growing without bound
@@ -3982,18 +8310,248 @@ GUARDIAN_DEFAULTS = {
 _SEVERITY_RANK = {"info": 0, "warn": 1, "alert": 2}
 
 
+# The alert mailbox password is the one real secret NetScout keeps. It is never stored as typed where the
+# OS offers better: on Windows it is sealed with DPAPI (CryptProtectData), so the saved value is useless to
+# anyone but this Windows account on this PC; on macOS/Linux it sits in the owner-only (0600) config file,
+# the protection ~/.netrc and git's credential store rely on. Setting NETSCOUT_SMTP_PASS in the environment
+# supplies it at run time instead - that value is never written anywhere.
+SMTP_PASS_ENV = "NETSCOUT_SMTP_PASS"
+_DPAPI_ENTROPY = b"NetScout-Guardian-SMTP-v1"
+
+
+def _dpapi(data, protect=True):
+    """Windows DPAPI seal/unseal of bytes for the current user (no prompt). Raises OSError on failure or on
+    any other OS."""
+    if OS != "Windows":
+        raise OSError("DPAPI is Windows-only")
+    import ctypes
+    from ctypes import wintypes
+
+    class _Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(b):
+        buf = ctypes.create_string_buffer(b, len(b))
+        return _Blob(len(b), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    fn.argtypes = [ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.POINTER(_Blob), ctypes.c_void_p,
+                   ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Blob)]
+    fn.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    src, _keep1 = blob(data)
+    ent, _keep2 = blob(_DPAPI_ENTROPY)
+    out = _Blob()
+    if not fn(ctypes.byref(src), None, ctypes.byref(ent), None, None, 0x1, ctypes.byref(out)):  # UI_FORBIDDEN
+        raise OSError("DPAPI refused the data")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def security_backend():
+    """Which OS secret store is available to protect saved passwords: 'dpapi' (Windows), 'keychain' (macOS),
+    'secretservice' (Linux libsecret, via secret-tool), or None when only file permissions protect them."""
+    if OS == "Windows":
+        return "dpapi"
+    if OS == "Darwin" and shutil.which("security"):
+        return "keychain"
+    if OS == "Linux" and shutil.which("secret-tool"):
+        return "secretservice"
+    return None
+
+
+_SECRET_SELFTEST = None          # cached (ok, backend) from one real store-and-read-back
+
+
+def credentials_secure(refresh=False):
+    """(ok, message): how stored passwords are protected RIGHT NOW. Decided by an actual round trip - a canary
+    is sealed into the OS secret store and read back - so the message can never claim a protection that isn't
+    working (e.g. a Secret Service that is installed but locked, or no desktop session)."""
+    global _SECRET_SELFTEST
+    b = security_backend()
+    if _SECRET_SELFTEST is None or refresh or _SECRET_SELFTEST[1] != b:
+        ok = False
+        if b:
+            canary = "ns-" + "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(20))
+            try:
+                sealed = _secret_seal(canary, account="netscout-selftest")
+                ok = sealed != canary and _secret_open(sealed) == canary
+            except Exception:
+                ok = False
+        _SECRET_SELFTEST = (ok, b)
+    ok = _SECRET_SELFTEST[0]
+    if ok and b == "dpapi":
+        return True, "Saved passwords are sealed with Windows DPAPI (bound to your Windows account) - verified."
+    if ok and b == "keychain":
+        return True, "Saved passwords are kept in the macOS Keychain - verified."
+    if ok and b == "secretservice":
+        return True, "Saved passwords are kept in the Linux Secret Service (libsecret) - verified."
+    if b:
+        return False, (f"A secret store ({b}) is present but not usable right now (locked, or no desktop session) - "
+                       "saved passwords are protected only by owner-only (0600) file permissions.")
+    return False, ("No OS secret store was found - saved passwords are protected only by this file's "
+                   "owner-only (0600) permissions. On Linux, install libsecret's 'secret-tool' for stronger "
+                   "protection.")
+
+
+# ---- Linux Secret Service (secret-tool): the password goes over stdin, never onto a command line ----
+def _ss_store(account, secret):
+    try:
+        p = subprocess.run(["secret-tool", "store", f"--label=NetScout {account}", "application", "netscout",
+                            "account", account], input=secret.encode("utf-8"), capture_output=True, timeout=15)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _ss_lookup(account):
+    try:
+        p = subprocess.run(["secret-tool", "lookup", "application", "netscout", "account", account],
+                           capture_output=True, timeout=15)
+        return p.stdout.decode("utf-8") if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---- macOS Keychain through the Security framework (no password on any command line) ----
+_KC = None
+
+
+def _keychain():
+    global _KC
+    if _KC is None:
+        import ctypes
+        sec = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Security.framework/Security")
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        u32, vp = ctypes.c_uint32, ctypes.c_void_p
+        sec.SecKeychainAddGenericPassword.argtypes = [vp, u32, ctypes.c_char_p, u32, ctypes.c_char_p, u32,
+                                                      ctypes.c_char_p, ctypes.POINTER(vp)]
+        sec.SecKeychainFindGenericPassword.argtypes = [vp, u32, ctypes.c_char_p, u32, ctypes.c_char_p,
+                                                       ctypes.POINTER(u32), ctypes.POINTER(vp), ctypes.POINTER(vp)]
+        sec.SecKeychainItemModifyAttributesAndData.argtypes = [vp, vp, u32, ctypes.c_char_p]
+        sec.SecKeychainItemFreeContent.argtypes = [vp, vp]
+        cf.CFRelease.argtypes = [vp]
+        for fn in (sec.SecKeychainAddGenericPassword, sec.SecKeychainFindGenericPassword,
+                   sec.SecKeychainItemModifyAttributesAndData, sec.SecKeychainItemFreeContent):
+            fn.restype = ctypes.c_int32
+        _KC = (ctypes, sec, cf)
+    return _KC
+
+
+def _kc_store(account, secret):
+    try:
+        ctypes, sec, cf = _keychain()
+        svc, acc, pw = b"NetScout", account.encode("utf-8"), secret.encode("utf-8")
+        item = ctypes.c_void_p()
+        n, data = ctypes.c_uint32(), ctypes.c_void_p()
+        st = sec.SecKeychainFindGenericPassword(None, len(svc), svc, len(acc), acc, ctypes.byref(n), ctypes.byref(data),
+                                                ctypes.byref(item))
+        if st == 0:
+            sec.SecKeychainItemFreeContent(None, data)
+            st = sec.SecKeychainItemModifyAttributesAndData(item, None, len(pw), pw)
+            cf.CFRelease(item)
+            return st == 0
+        return sec.SecKeychainAddGenericPassword(None, len(svc), svc, len(acc), acc, len(pw), pw, None) == 0
+    except Exception:
+        return False
+
+
+def _kc_lookup(account):
+    try:
+        ctypes, sec, cf = _keychain()
+        svc, acc = b"NetScout", account.encode("utf-8")
+        n, data = ctypes.c_uint32(), ctypes.c_void_p()
+        if sec.SecKeychainFindGenericPassword(None, len(svc), svc, len(acc), acc, ctypes.byref(n), ctypes.byref(data),
+                                              None) != 0:
+            return ""
+        out = ctypes.string_at(data, n.value).decode("utf-8")
+        sec.SecKeychainItemFreeContent(None, data)
+        return out
+    except Exception:
+        return ""
+
+
+def _secret_seal(plain, account="smtp"):
+    """The form a password is saved in: 'dpapi:<base64>' on Windows, 'keychain:<account>' (macOS Keychain) or
+    'secretservice:<account>' (Linux libsecret) where that store works; otherwise as typed, in a file only its
+    owner can read ('' stays ''). `account` names the secret in the OS store (smtp, power, snmpv3:<ip>...)."""
+    if not plain:
+        return ""
+    if OS == "Windows":
+        try:
+            return "dpapi:" + base64.b64encode(_dpapi(plain.encode("utf-8"), True)).decode("ascii")
+        except Exception:
+            pass                     # DPAPI unavailable (very unusual): the profile folder's ACL still applies
+        return plain
+    b = security_backend()
+    if b == "secretservice" and _ss_store(account, plain) and _ss_lookup(account) == plain:
+        return "secretservice:" + account
+    if b == "keychain" and _kc_store(account, plain) and _kc_lookup(account) == plain:
+        return "keychain:" + account
+    return plain
+
+
+def _secret_open(stored):
+    """The usable password from its saved form. A value sealed by another account or PC can't be opened
+    here and comes back '' - the GUI then simply asks for it again."""
+    stored = stored if isinstance(stored, str) else ""
+    if stored.startswith("dpapi:"):
+        try:
+            return _dpapi(base64.b64decode(stored[6:]), False).decode("utf-8")
+        except Exception:
+            return ""
+    if stored.startswith("secretservice:"):
+        return _ss_lookup(stored[len("secretservice:"):])
+    if stored.startswith("keychain:"):
+        return _kc_lookup(stored[len("keychain:"):])
+    return stored
+
+
 def guardian_config_load():
-    """The Guardian's settings, defaults filled in for any key the saved file is missing."""
+    """The Guardian's settings, defaults filled in for any key the saved file is missing. The SMTP password
+    comes back usable (unsealed, or from NETSCOUT_SMTP_PASS); a password an older version saved as typed is
+    sealed on the spot on Windows, and its backup with it."""
     cfg = dict(GUARDIAN_DEFAULTS)
     cfg.update(_load_json(GUARDIAN_FILE, {}))
+    if OS != "Windows" and os.path.exists(GUARDIAN_FILE):
+        try:
+            os.chmod(GUARDIAN_FILE, 0o600)   # files from before 1.6.0 were created world-readable
+        except OSError:
+            pass
+    stored = cfg.get("smtp_pass") or ""
+    cfg["smtp_pass"] = _secret_open(stored)
+    env = os.environ.get(SMTP_PASS_ENV)
+    if env:
+        cfg["smtp_pass"] = env
+    elif stored and not str(stored).startswith(("dpapi:", "keychain:", "secretservice:")) and (
+            OS == "Windows" or credentials_secure()[0]):
+        try:
+            guardian_config_save(dict(cfg))
+            if str((_load_json(GUARDIAN_FILE, {}) or {}).get("smtp_pass", "")).startswith(("dpapi:", "keychain:",
+                                                                                              "secretservice:")):
+                durable_copy(GUARDIAN_FILE, _bak_path(GUARDIAN_FILE))   # the backup must not keep it as typed
+        except OSError:
+            pass
     return cfg
 
 
 def guardian_config_save(cfg):
-    """Persist the Guardian settings (merged onto the defaults so the file is always complete)."""
+    """Persist the Guardian settings (merged onto the defaults so the file is always complete). Returns the
+    settings as given (password usable); only the saved copy has it sealed."""
     full = dict(GUARDIAN_DEFAULTS)
     full.update(cfg or {})
-    _save_json_atomic(GUARDIAN_FILE, full)
+    disk = dict(full)
+    env = os.environ.get(SMTP_PASS_ENV)
+    if env and full.get("smtp_pass") == env:
+        # it came from the environment: keep whatever was saved before and never write the env value
+        disk["smtp_pass"] = (_load_json(GUARDIAN_FILE, {}) or {}).get("smtp_pass", "")
+    else:
+        disk["smtp_pass"] = _secret_seal(full.get("smtp_pass") or "")
+    _save_json_atomic(GUARDIAN_FILE, disk)
     return full
 
 
@@ -4087,11 +8645,8 @@ def guardian_baseline_load():
 
 
 def guardian_baseline_clear():
-    try:
-        os.remove(BASELINE_FILE)
-        return True
-    except OSError:
-        return False
+    # the backup goes too: a deliberate clear must not come back the next time the file is repaired
+    return durable_remove(BASELINE_FILE)
 
 
 def guardian_baseline_drift(devs):
@@ -5740,12 +10295,15 @@ async def _ble_scan_async(duration, cancel, log):
         # active scanning also requests the scan RESPONSE, which often carries the device's name even
         # when its passive advertisement doesn't - a real improvement in how many devices get named.
         # Not every bleak backend/version accepts the kwarg, so an unsupported one falls back cleanly.
-        async with BleakScanner(detection_callback=on_detect, scanning_mode="active") as scanner:
+        async with BleakScanner(detection_callback=on_detect, scanning_mode="active"):
             await _ble_wait(duration, cancel)
     except TypeError:
-        async with BleakScanner(detection_callback=on_detect) as scanner:
+        async with BleakScanner(detection_callback=on_detect):
             await _ble_wait(duration, cancel)
     return list(found.values())
+
+
+BLEAK_REQ = "bleak<4"
 
 
 def ensure_bleak(log=print):
@@ -5773,8 +10331,11 @@ def ensure_bleak(log=print):
         # published for yet makes pip try to COMPILE winrt's C++/WinRT bindings instead - which needs a full,
         # fully C++20-conformant MSVC toolchain and can take minutes only to fail with an obscure internal
         # compiler crash, instead of the clear, instant "no matching distribution" pip would otherwise give.
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--only-binary=:all:", "bleak"],
-                           capture_output=True, text=True, timeout=120, **NOWIN)
+        # 5.0: capped below the next major (bleak 1.0 removed deprecated APIs; 1.x-3.x keep the ones used here:
+        # BleakScanner(detection_callback=, scanning_mode=) and AdvertisementData.rssi / local_name). Python 3.8
+        # gets the last release that supports it (0.22.x) automatically.
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--only-binary=:all:", BLEAK_REQ],
+                           capture_output=True, text=True, errors="replace", timeout=120, **NOWIN)
     except Exception as e:
         log(f"Could not run pip automatically ({e}).")
         return False
@@ -5789,7 +10350,7 @@ def ensure_bleak(log=print):
                     "build. Try a standard Python 3.11, 3.12 or 3.13 from python.org instead (not a "
                     "pre-release or a 'free-threaded' / 't' build), then run NetScout again.")
         log("Automatic install failed" + (f": {tail.strip()}" if tail else ".") + hint +
-            "\nYou can install it yourself with:  pip install bleak   (or: pip install --user bleak)")
+            "\nYou can install it yourself with:  pip install \"bleak<4\"   (or: pip install --user \"bleak<4\")")
         return False
     try:
         import importlib
@@ -5843,7 +10404,7 @@ def _classic_bt_scan_linux(duration, cancel):
     secs = max(1, int(round(duration)))
     try:
         p = subprocess.Popen(["bluetoothctl", "--timeout", str(secs), "scan", "on"],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     except Exception:
         return []
     lines, end = [], time.time() + secs + 5
@@ -5885,7 +10446,7 @@ def bluetooth_scan(duration=8, log=print, cancel=None, include_classic=True, env
         return [], ("Bluetooth scanning needs the 'bleak' package, and installing it automatically just now "
                    "didn't work (see the message above - usually no internet access, or no permission to "
                    "write to Python's package folder).\n"
-                   "Install it yourself with:  pip install bleak   (or: pip install --user bleak)\n"
+                   "Install it yourself with:  pip install \"bleak<4\"   (or: pip install --user \"bleak<4\")\n"
                    "Then run this tool again. No administrator rights are normally needed - only that "
                    "Bluetooth itself is switched on.")
     if not _BT_LOCK.acquire(blocking=False):
@@ -6049,6 +10610,8 @@ def bt_lines(devices):
 
 # ----------------------------------------------------------------- port scanner
 SERVICE_NAMES = {
+    5986: "WinRM (TLS)", 5001: "Synology DSM (TLS)", 8001: "Samsung TV API", 8006: "Proxmox", 8060: "Roku",
+    8123: "Home Assistant", 9999: "TP-Link Kasa", 32400: "Plex", 34567: "DVR (XMEye)",
     20: "FTP data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 67: "DHCP", 69: "TFTP", 80: "HTTP",
     88: "Kerberos", 110: "POP3", 111: "RPC", 123: "NTP", 135: "MS-RPC", 137: "NetBIOS", 139: "NetBIOS session",
     143: "IMAP", 161: "SNMP", 389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 500: "IKE/IPsec", 514: "Syslog",
@@ -6063,9 +10626,9 @@ SERVICE_NAMES = {
     9200: "Elasticsearch", 11211: "Memcached", 27017: "MongoDB", 37777: "Dahua DVR", 62078: "iOS sync",
     79: "finger", 177: "XDMCP", 2082: "cPanel", 2083: "cPanel (TLS)", 2379: "etcd", 3478: "STUN",
     4444: "metasploit/alt", 5500: "VNC (reverse)", 5601: "Kibana", 5938: "TeamViewer", 5984: "CouchDB",
-    6000: "X11", 6667: "IRC", 7001: "WebLogic", 8086: "InfluxDB", 8123: "Home Assistant", 8161: "ActiveMQ",
+    6000: "X11", 6667: "IRC", 7001: "WebLogic", 8086: "InfluxDB", 8161: "ActiveMQ",
     8883: "MQTT (TLS)", 9042: "Cassandra", 10000: "Webmin", 15672: "RabbitMQ admin", 25565: "Minecraft",
-    31337: "backdoor (historic)", 32400: "Plex", 51820: "WireGuard",
+    31337: "backdoor (historic)", 51820: "WireGuard",
 }
 RISKY_PORTS = {
     20: "FTP data channel - FTP itself already sends passwords in clear text",
@@ -6174,9 +10737,27 @@ def parse_ports(text):
     return sorted(out)
 
 
+IPV6_INTERNAL = (ipaddress.ip_network("fc00::/7"), ipaddress.ip_network("fe80::/10"))   # ULA, link-local
+
+
 def is_private_ip(ip):
-    a = ipaddress.ip_address(ip)
+    """Internal address check, IPv4 and IPv6 (5.0: unique-local fc00::/7 and link-local fe80::/10 count as
+    internal - before, every IPv6 address was refused as 'not an internal address')."""
+    a = ipaddress.ip_address(str(ip).split("%")[0])          # fe80::1%eth0: the zone is not part of the address
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    if a.version == 6:
+        return a.is_loopback or any(a in n for n in IPV6_INTERNAL)
     return a.is_loopback or any(a in n for n in RFC1918)
+
+
+def ip_sort_key(ip):
+    """Numeric order for IPv4 and IPv6 alike (IPv4 first). Sorting dotted quads with int() crashed on IPv6."""
+    try:
+        a = ipaddress.ip_address(str(ip).split("%")[0])
+        return (a.version, int(a), str(ip))
+    except ValueError:
+        return (9, 0, str(ip))
 
 
 DISCOVERY_PORTS = (443, 80, 445, 22, 135, 139, 3389, 8080, 62078)
@@ -6197,35 +10778,16 @@ def tcp_alive(ip, ports=DISCOVERY_PORTS, timeout=0.4):
 
 
 def tcp_sweep(hosts, ports=DISCOVERY_PORTS, timeout=0.4, stopped=None):
-    """Which of `hosts` answer a TCP connect on any of `ports`, returned as a set. Every (host, port) pair is
-    probed in one parallel wave with a per-host early exit, so a silent address costs about a single connect
-    timeout instead of one-per-port in series, and a reachable host is counted the moment its fastest port
-    replies. A 'connection refused'/'reset' still means something is there. Needs no admin rights and no ICMP,
-    so it finds hosts that block ping - far faster and more thorough on every network than checking hosts one
-    at a time with tcp_alive()."""
+    """Which of `hosts` answer a TCP connect on any of `ports`, as a set. Every (host, port) pair is in
+    flight at once on one selector (tcp_probe_many), so a silent address costs about a single connect
+    timeout. A 'connection refused'/'reset' still means something is there. Needs no admin rights and no
+    ICMP, so it finds hosts that block ping."""
     hosts = list(hosts)
     if not hosts:
         return set()
-    stop = stopped if callable(stopped) else (lambda: False)
-    found, lock = set(), threading.Lock()
-    pairs = [(h, p) for h in hosts for p in ports]
-
-    def _one(hp):
-        h, p = hp
-        if h in found or stop():       # another port already proved this host is up - don't bother
-            return
-        try:
-            socket.create_connection((h, p), timeout=timeout).close()
-        except (ConnectionRefusedError, ConnectionResetError):
-            pass                       # refused/reset is still an answer: a host is there
-        except OSError:
-            return                     # timed out / unreachable on this port
-        with lock:
-            found.add(h)
-
-    with cf.ThreadPoolExecutor(_workers(len(pairs))) as ex:
-        list(ex.map(_one, pairs))
-    return found
+    stop = _CallFlag(stopped) if callable(stopped) else None
+    res = tcp_probe_many([(h, p) for h in hosts for p in ports], timeout=timeout, cancel=stop)
+    return {h for (h, _p) in res}
 
 
 def discover_hosts(net, log=print, cancel=None):
@@ -6234,9 +10796,12 @@ def discover_hosts(net, log=print, cancel=None):
     stopped = (lambda: cancel is not None and cancel.is_set())
     hosts = [str(h) for h in net.hosts()]
     log(f"Looking for live hosts in {net} ({len(hosts)} addresses)...")
-    with cf.ThreadPoolExecutor(128) as ex:
-        res = list(ex.map(lambda h: False if stopped() else is_alive(h), hosts))
-    found = {h for h, ok in zip(hosts, res) if ok}
+    if _overridden("is_alive") or _overridden("ping_probe") or _overridden("ping_rtt"):
+        with cf.ThreadPoolExecutor(128) as ex:
+            res = list(ex.map(lambda h: False if stopped() else is_alive(h), hosts))
+        found = {h for h, ok in zip(hosts, res) if ok}
+    else:
+        found = set(icmp_sweep(hosts, timeouts=(0.5, 0.7), cancel=cancel))
     found |= {ip for ip in arp_table() if ipaddress.ip_address(ip) in net
               and ip != str(net.broadcast_address) and not ipaddress.ip_address(ip).is_multicast}
     rest = [h for h in hosts if h not in found]
@@ -6265,8 +10830,9 @@ def resolve_targets(text, info, log=print, cancel=None):
         if "/" in t:
             out += discover_hosts(parse_range(t), log, cancel)
             continue
+        addr, _pct, zone = t.partition("%")
         try:
-            ip = str(ipaddress.ip_address(t))
+            ip = str(ipaddress.ip_address(addr)) + (f"%{zone}" if zone else "")
         except ValueError:
             try:
                 ip = socket.gethostbyname(t)
@@ -6274,9 +10840,9 @@ def resolve_targets(text, info, log=print, cancel=None):
                 raise ValueError(f"Cannot resolve '{t}'.")
         if not is_private_ip(ip):
             raise ValueError(f"{ip} is not an internal address. Only your own networks (10.x, 172.16-31.x, "
-                             "192.168.x) can be scanned.")
+                             "192.168.x, IPv6 fd00::/8 and fe80::) can be scanned.")
         out.append(ip)
-    return sorted(set(out), key=lambda x: tuple(map(int, x.split("."))))
+    return sorted(set(out), key=ip_sort_key)
 
 
 def parse_networks(text, max_total=16384):
@@ -6342,8 +10908,15 @@ def grab_banner(ip, port):
     return re.sub(r"[^\x20-\x7e]", "", line)[:60]
 
 
-def port_scan(targets, ports, log=print, cancel=None, grab_banners=True, timeout=0.5, progress=None):
-    """TCP connect scan (no special privileges needed). Returns one dict per OPEN port."""
+def port_scan(targets, ports, log=print, cancel=None, grab_banners=True, timeout=0.5, progress=None,
+              intensity="auto"):
+    """TCP connect scan (no special privileges needed). Returns one dict per OPEN port.
+    5.0: with grab_banners, every open port is then identified by netscout_intel.svcprobe - safe read-only
+    probes, port-independent, with product, version, evidence and an identification status (confirmed /
+    probable / assumed / unknown). Without the netscout_intel folder the 4.x banner grab is used.
+    intensity "auto" = "deep" (every probe, also on unusual ports) for one host, "standard" for several.
+    UDP 53 / 161 in the port list are asked too (DNS version.bind, SNMPv3 engine discovery) - only the
+    ones that answer are listed, as UDP rows."""
     stopped = (lambda: cancel is not None and cancel.is_set())
     if len(targets) * len(ports) > MAX_PROBES:
         raise ValueError(f"Too many probes ({len(targets)} hosts x {len(ports)} ports). "
@@ -6373,10 +10946,26 @@ def port_scan(targets, ports, log=print, cancel=None, grab_banners=True, timeout
             # (a flaky hop, a race on the remote port) so "open" in the results means it answered twice
             confirmed = list(ex.map(one, opened))
             opened = [job for job, ok in zip(opened, confirmed) if ok]
-        banners = list(ex.map(lambda j: grab_banner(*j) if grab_banners and not stopped() else "", opened))
-        # TLS ports say nothing until a handshake - read the certificate instead (whose, and when it dies)
-        tls_jobs = [j for j, b in zip(opened, banners) if grab_banners and not b and j[1] in TLS_PORTS]
-        tls_info = dict(zip(tls_jobs, ex.map(lambda j: {} if stopped() else tls_cert(*j), tls_jobs)))
+        ident, sp = {}, None
+        if grab_banners and opened and not stopped():
+            try:
+                from netscout_intel import svcprobe as sp
+            except ImportError:                          # netscout.py on its own: the 4.x banner grab below
+                sp = None
+        if intensity == "auto":
+            intensity = "deep" if len(set(targets)) == 1 else "standard"
+        if sp is not None:
+            log(f"Identifying {len(opened)} open port(s) - safe read-only probes ({intensity}) ...")
+            for r5 in sp.detect([(ip, p, "tcp") for ip, p in opened], intensity=intensity,
+                                workers=min(64, len(opened)), cancel=cancel):
+                ident[(r5["ip"], r5["port"])] = r5
+            banners = [ident[j]["banner"] if j in ident else "" for j in opened]
+            tls_info = {}
+        else:
+            banners = list(ex.map(lambda j: grab_banner(*j) if grab_banners and not stopped() else "", opened))
+            # TLS ports say nothing until a handshake - read the certificate instead (whose, and when it dies)
+            tls_jobs = [j for j, b in zip(opened, banners) if grab_banners and not b and j[1] in TLS_PORTS]
+            tls_info = dict(zip(tls_jobs, ex.map(lambda j: {} if stopped() else tls_cert(*j), tls_jobs)))
     res = []
     for (ip, p), b in zip(opened, banners):
         cert = tls_info.get((ip, p)) or {}
@@ -6385,19 +10974,82 @@ def port_scan(targets, ports, log=print, cancel=None, grab_banners=True, timeout
             b = (f"TLS {cert.get('proto', '')} CN={cert.get('subject') or '?'}"
                  + ("" if left is None else f" ({left} days left)" if left >= 0 else " (EXPIRED)"))[:60]
         vulns = banner_vulns(b)
-        notes = [RISKY_PORTS.get(p, "")] + [n for _s, n in vulns] + cert_warnings(cert)
-        res.append({"ip": ip, "port": p, "proto": "TCP", "state": "open", "service": service_name(p), "banner": b,
-                    "note": " | ".join(x for x in notes if x), "vuln": worst([s for s, _n in vulns]),
-                    "vulns": [list(v) for v in vulns]})
-    res.sort(key=lambda r: (tuple(map(int, r["ip"].split("."))), r["port"]))
+        r5 = ident.get((ip, p))
+        warn = (r5.get("tls") or {}).get("warnings", []) if r5 else cert_warnings(cert)
+        notes = [RISKY_PORTS.get(p, "")] + [n for _s, n in vulns] + list(warn) + ([r5["note"]] if r5 and r5.get("note") else [])
+        row = {"ip": ip, "port": p, "proto": "TCP", "state": "open", "service": service_name(p), "banner": b,
+               "note": " | ".join(x for x in notes if x), "vuln": worst([s for s, _n in vulns]),
+               "vulns": [list(v) for v in vulns]}
+        if r5:
+            row.update({k: r5[k] for k in ("product", "vendor", "version", "extra", "status", "confidence",
+                                           "product_confidence", "method", "fingerprint", "evidence", "tls",
+                                           "os_hints", "expected", "mismatch", "errors", "ts")})
+            row["service"] = r5["service"]
+            row["pv"] = " ".join(x for x in (r5["product"], r5["version"]) if x) or "-"
+            row["ident"] = f"{r5['status']} {int(round(r5['confidence'] * 100))}%" if r5["status"] in (
+                "confirmed", "probable") else r5["status"]
+        res.append(row)
+    udp = [p for p in (53, 161) if p in set(ports)]
+    if sp is not None and udp and not stopped():
+        for r5 in sp.detect([(ip, p, "udp") for ip in targets for p in udp], workers=min(64, len(targets) * 2),
+                            cancel=cancel):
+            if r5["status"] not in ("confirmed", "probable"):
+                continue                      # UDP silence proves nothing - such ports are not listed
+            res.append({"ip": r5["ip"], "port": r5["port"], "proto": "UDP", "state": "open", "service": r5["service"],
+                        "banner": r5["banner"] or " ".join(x for x in (r5["product"], r5["version"]) if x),
+                        "note": " | ".join(x for x in (RISKY_PORTS.get(r5["port"], ""), r5.get("note")) if x),
+                        "vuln": "", "vulns": [], "pv": " ".join(x for x in (r5["product"], r5["version"]) if x) or "-",
+                        "ident": f"{r5['status']} {int(round(r5['confidence'] * 100))}%",
+                        **{k: r5[k] for k in ("product", "vendor", "version", "extra", "status", "confidence",
+                                              "product_confidence", "method", "fingerprint", "evidence", "tls",
+                                              "os_hints", "expected", "mismatch", "errors", "ts")}})
+    res.sort(key=lambda r: (ip_sort_key(r["ip"]), r["port"], r["proto"]))
     return res
 
 
+def identify_host_lines(host, ports, log=print, cancel=None):
+    """CLI 'identify': every open port's service (deep probes) and one OS verdict with all of its evidence."""
+    targets = resolve_targets(host, net_info())
+    if len(targets) != 1:
+        raise ValueError("identify takes one host - use 'ports' for ranges")
+    ip = targets[0]
+    try:
+        from netscout_intel import osprobe as op
+    except ImportError:
+        raise ValueError("identify needs the netscout_intel folder next to netscout.py")
+    log(f"Identifying {ip}: {len(ports)} port(s), safe read-only probes - only on networks you own.")
+    rows = port_scan([ip], ports, log=log, cancel=cancel, intensity="deep")
+    _alive, ttl, _ms = ping_rtt(ip) if ":" not in ip else (False, None, None)
+    tcp = [r["port"] for r in rows if r["proto"] == "TCP"]
+    stack = op.observe(ip, tcp[0] if tcp else None, ttl=ttl, cancel=cancel)
+    smb = probe_smb(ip) if 445 in tcp else {}
+    v = op.verdict_for_device({"ttl": ttl, "stack": stack, "smb": smb, "services": [r for r in rows if r.get("status")]})
+    caps = op.capabilities()
+    lines = port_lines(rows) + ["", f"OPERATING SYSTEM: {v['display']}",
+                                f"  status {v['status']}, confidence {int(round(v['confidence'] * 100))}%"]
+    for k in ("family", "distribution", "version", "kernel", "netdev"):
+        if v.get(k):
+            lines.append(f"  {k:<13}{v[k]}")
+    if v["candidates"][1:]:
+        lines.append("  candidates   " + ", ".join(f"{c['family']} {int(round(c['confidence'] * 100))}%"
+                                                  for c in v["candidates"]))
+    lines.append("  evidence (each source counted once):")
+    for e in v["evidence"]:
+        lines.append(f"   {'-' if e.get('against') else '+'} [{e['class']}] {e['family'] or '?'} "
+                     f"{int(round(e['confidence'] * 100))}%: {e['detail']}")
+    if not caps["raw_syn"]:
+        lines.append(f"  note: no TCP stack fingerprint from this machine - {caps['raw_syn_why']}")
+    return lines
+
+
 def port_lines(results):
-    lines = [f"{'IP':<16}{'PORT':<8}{'SERVICE':<26}{'BANNER / INFO':<50}NOTE", "-" * 130]
-    for r in results:
-        lines.append(f"{r['ip']:<16}{str(r['port']) + '/tcp':<8}{r['service'][:24]:<26}{r['banner'][:48] or '-':<50}"
-                     f"{r['note']}")
+    w = max([16] + [len(str(r["ip"])) + 2 for r in results])           # IPv6 addresses are wider
+    lines = [f"{'IP':<{w}}{'PORT':<11}{'SERVICE':<14}{'PRODUCT / VERSION':<34}{'IDENTIFIED':<15}"
+             f"{'BANNER / INFO':<40}NOTE", "-" * (w + 154)]
+    for r in results:                                    # 11: "65535/tcp" plus a gap before SERVICE
+        lines.append(f"{r['ip']:<{w}}{str(r['port']) + '/' + str(r.get('proto') or 'tcp').lower():<11}{r['service'][:12]:<14}"
+                     f"{(r.get('pv') or '-')[:32]:<34}{(r.get('ident') or '-')[:13]:<15}"
+                     f"{r['banner'][:38] or '-':<40}{r['note']}")
     hosts = len({r["ip"] for r in results})
     lines.append(f"\n{len(results)} open port(s) on {hosts} host(s). Closed and filtered ports are not listed.")
     return lines
@@ -6524,6 +11176,67 @@ def weekly_schedule_command(os_name, program=None, at="08:00", weekday="MON"):
                 f'/sc weekly /d {weekday} /st {at} /f')
     dow = {"MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6, "SUN": 0}.get((weekday or "MON").upper(), 1)
     return (f'(crontab -l 2>/dev/null; echo "{int(mm)} {int(hh)} * * {dow} {prog} wreport --email") | crontab -')
+
+
+def record_scan(devs: List[Dict[str, Any]], info: Optional[Dict[str, Any]] = None) -> bool:
+    """Remember a finished scan in the asset inventory, graded exactly like the health report grades it, so
+    the dashboard's grade-over-time matches what the report says. Pass the FULL device list (before any
+    display filter), or a filtered view would look like the network shrank. Best-effort; never raises."""
+    try:
+        grade = str(health_report(devs or [], info=info)["grade"])
+    except Exception:
+        grade = ""
+    return inventory_record(devs or [], info=info, grade=grade)
+
+
+def dashboard_summary(days: int = 30) -> Dict[str, Any]:
+    """Everything the DASHBOARD home screen shows, in one call: the latest grade (and the previous one, for
+    the up/down arrow), devices on the last scan, devices known in total, new this week, at risk right now,
+    the device/grade trend, the worst-first list of devices that need a look (seen in the last week), the
+    most recent actions from the audit log, a by-type breakdown, and the power picture - the estimated
+    after-hours waste from the latest snapshot plus how many power policies have been applied. Reads only
+    local stores; never raises. Kept in the engine so a future fleet server can serve the same summary."""
+    out: Dict[str, Any] = {"scans": 0, "grade": "", "prev_grade": "", "devices": 0, "online": 0,
+                           "total_known": 0, "new_7d": 0, "at_risk": 0, "seen_24h": 0, "last_scan_ts": "",
+                           "trend": [], "risky": [], "recent": [], "by_type": [], "power": None,
+                           "policies_applied": 0}
+    rank = lambda r: _DEV_RISK_RANK.get(str(r.get("last_risk") or "").upper(), 0)   # noqa: E731
+    try:
+        st = inventory_stats()
+        trend = inventory_trends(days=days)
+        last = st.get("last_scan") or {}
+        out.update({
+            "scans": st["scans"], "total_known": st["total"], "new_7d": st["new_7d"],
+            "seen_24h": st["seen_24h"], "by_type": st["by_type"][:8], "trend": trend,
+            "grade": last.get("grade") or "", "devices": int(last.get("devices") or 0),
+            "online": int(last.get("online") or 0), "last_scan_ts": last.get("ts") or "",
+            "at_risk": sum(int(last.get(k) or 0) for k in ("critical", "high", "medium")),
+            "prev_grade": trend[-2]["grade"] if len(trend) >= 2 else "",
+        })
+        cutoff = (datetime.datetime.now() - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+        risky = [r for r in inventory_list(limit=5000) if rank(r) >= 2 and str(r.get("last_seen", "")) >= cutoff]
+        risky.sort(key=lambda r: (-rank(r), str(r.get("label") or "").lower()))
+        out["risky"] = risky[:10]
+    except Exception:
+        pass
+    try:
+        out["recent"] = audit_entries(8)
+        out["policies_applied"] = sum(1 for e in audit_entries(1_000_000)
+                                      if str(e.get("action", "")).startswith("power policy") and e.get("ok") is True)
+    except Exception:
+        pass
+    try:
+        snaps = list_snapshots()
+        if snaps:
+            sv = saver_settings_load()     # the currency, price and hours the user set in POWER SAVER
+            rep = power_saver_report(load_snapshot(snaps[0]["stamp"]), watts=sv["watts"],
+                                     hours_per_day=sv["hours_per_day"], price_kwh=sv["price_kwh"],
+                                     currency=sv["currency"], days_per_year=sv["days_per_year"])
+            out["power"] = {"cost_year": rep["total_cost_year"], "kwh_year": rep["total_kwh_year"],
+                            "machines": rep["machines"], "currency": rep["currency"]}
+    except Exception:
+        out["power"] = None
+    return out
 
 
 def health_report_html(report):
@@ -6972,13 +11685,26 @@ def wake_on_lan(mac, ip=None, mask=None, port=9):
 POWER_ACTIONS = ("off", "restart", "cancel")
 
 
+def os_family_for_power(dev):
+    """The OS family power control may rely on: the 5.0 verdict's family when it is identified or probable,
+    nothing when the evidence conflicts (never read "Windows" out of "conflicting: Linux / Windows"), else the
+    4.x OS text."""
+    v = dev.get("os_verdict") if isinstance(dev.get("os_verdict"), dict) else None
+    if v:
+        if v.get("status") in ("identified", "probable"):
+            return {"macOS": "macOS", "BSD": "Unix", "Unix": "Unix"}.get(v.get("family"), v.get("family") or "")
+        if v.get("status") == "conflicting":
+            return ""
+    return str(dev.get("os") or "")
+
+
 def power_methods(dev):
     """Which legitimate remote power-off routes a scanned device offers, judged from its open ports and
     type: 'windows' (Windows remote shutdown, needs admin rights on it) and/or 'ssh' (needs an SSH key
     login with sudo on it). Phones, TVs, cameras and IoT gadgets have no standard remote power-off."""
     ports = set(dev.get("ports") or [])
     t = dev.get("type") or ""
-    os_ = (dev.get("os") or "").lower()
+    os_ = os_family_for_power(dev).lower()
     m = []
     if ports & {135, 139, 445} or ("windows" in os_ and t in ("Computer", "Laptop", "Desktop", "Server")):
         m.append("windows")
@@ -6992,7 +11718,293 @@ def power_methods(dev):
 # chooses and points at the BMC themselves - still fully credential-gated (the BMC authenticates).
 
 
-def shutdown_command(ip, action="off", method="windows", user="", delay=30, host_os=None):
+POWER_MAX_DELAY = 86400          # a shutdown can be scheduled up to 24 h ahead (the target's own timer holds it)
+
+
+def parse_when(text, now=None):
+    """DELAY as typed -> seconds from now. '30' = 30 s; '10m' / '1h30m' / '1h30' / '90s' = a duration;
+    '19:00' or '19.00' = the next 19:00 (tomorrow if it has passed); 'now' = 0. Raises ValueError for
+    anything else or anything more than 24 hours away."""
+    t = str(text if text is not None else "").strip().lower().replace(" ", "")
+    if t in ("", "now"):
+        return 0
+    hm = re.fullmatch(r"(\d+)h(\d{1,2})", t)
+    if re.fullmatch(r"\d+", t):
+        secs = int(t)
+    elif hm:
+        secs = int(hm.group(1)) * 3600 + int(hm.group(2)) * 60
+    elif re.fullmatch(r"(\d+h)?(\d+m(in)?)?(\d+s)?", t) and re.search(r"\d", t):
+        h = re.search(r"(\d+)h", t)
+        m = re.search(r"(\d+)m", t)
+        s = re.search(r"(\d+)s", t)
+        secs = (int(h.group(1)) * 3600 if h else 0) + (int(m.group(1)) * 60 if m else 0) + (int(s.group(1)) if s else 0)
+    else:
+        m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", t)
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            raise ValueError("Type seconds (30), a duration (10m, 1h30m) or a time of day (19:00).")
+        now = now or datetime.datetime.now()
+        at = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if at <= now:
+            at += datetime.timedelta(days=1)
+        secs = int(math.ceil((at - now).total_seconds()))   # never a moment early: 19:00 means 19:00
+    if secs > POWER_MAX_DELAY:
+        raise ValueError("That is more than 24 hours away - schedule it closer to the time.")
+    return secs
+
+
+def when_is_clock(text):
+    """True if a DELAY was typed as a time of day (19:00 / 19.00) rather than a duration - such a moment stays
+    fixed however long the confirmation takes; a duration counts from when the command is sent."""
+    return bool(re.fullmatch(r"\d{1,2}[:.]\d{2}", str(text or "").strip().replace(" ", "")))
+
+
+def fmt_wait(secs):
+    secs = int(max(0, secs))
+    if secs < 60:
+        return f"{secs} s"
+    if secs < 3600:
+        return f"{secs // 60} min {secs % 60:02d} s" if secs % 60 else f"{secs // 60} min"
+    return f"{secs // 3600} h {(secs % 3600) // 60:02d} min"
+
+
+WAKE_PORTS = (445, 3389, 22, 135, 139, 5985, 548, 5900, 80, 443)    # usual "a computer is up" ports
+POWER_PORTS = {"windows": (445, 135, 139, 3389), "winrm": (5985, 5986, 445, 135), "ssh": (22,)}
+
+
+def _pause(cancel, secs):
+    """Sleep `secs`; True as soon as `cancel` is set (then stop)."""
+    if cancel is not None:
+        return cancel.wait(secs)
+    time.sleep(secs)
+    return False
+
+
+def host_answers(ip, ports=(), wait_ms=900):
+    """Is this machine up right now? It answers a ping - or, because Windows often drops pings, any of
+    `ports` answers a TCP connect (accepted OR refused: only a running machine can refuse one)."""
+    if not ip:
+        return False
+    if ping_rtt(ip, wait_ms)[0]:
+        return True
+    if ports:
+        try:
+            return bool(tcp_probe_many([(ip, p) for p in ports], timeout=max(0.3, wait_ms / 1000.0)))
+        except Exception:
+            return False
+    return False
+
+
+def when_text(delay, now=None):
+    """'NOW', 'in 45 s', or 'at 19:00 (in 3 h 12 min)' for a power DELAY in seconds."""
+    delay = int(delay or 0)
+    if delay <= 0:
+        return "NOW"
+    if delay < 300:
+        return f"in {fmt_wait(delay)}"
+    now = now or datetime.datetime.now()
+    at = now + datetime.timedelta(seconds=delay)
+    return f"at {at:%H:%M}{'' if at.date() == now.date() else ' tomorrow'} (in {fmt_wait(delay)})"
+
+
+def wait_power_state(ip, want="off", timeout=300, cancel=None, progress=None, interval=2.0, pinger=None, ports=()):
+    """Watch a machine after a power command until it has really done it. want="off": it was answering
+    and stops (3 misses in a row - one lost reply can't fake it); "on": it answers; "restart": it goes
+    away, then comes back. "Answering" = a ping, or a TCP answer on `ports` (see host_answers). A machine
+    that never answered at all can't be confirmed either way - that is said, not guessed.
+    Returns (ok, seconds, message); progress(text) gets a line every 15 s."""
+    probe = pinger or (lambda h: host_answers(h, ports))
+    t0 = time.monotonic()
+    misses, ever_up, went_down, last_note = 0, False, False, 0.0
+    while True:
+        if cancel is not None and cancel.is_set():
+            return False, time.monotonic() - t0, f"{ip}: stopped watching."
+        up = bool(probe(ip))
+        el = time.monotonic() - t0
+        ever_up = ever_up or up
+        misses = 0 if up else misses + 1
+        if want == "on" and up:
+            return True, el, f"{ip} is ONLINE - it answered after {fmt_wait(el)}."
+        if want == "off" and ever_up and misses >= 3:
+            return True, el, f"{ip} is OFF - it stopped answering after {fmt_wait(el)}."
+        if want == "restart":
+            if ever_up and misses >= 2:
+                went_down = True
+            if went_down and up:
+                return True, el, f"{ip} RESTARTED - it went down and was back after {fmt_wait(el)}."
+        if want in ("off", "restart") and not ever_up and misses >= 3:
+            return False, el, (f"{ip}: can't confirm - it doesn't answer pings" + (" or connections" if ports else "")
+                               + ", so NetScout can't see it go off. Check on it in a minute.")
+        if el >= timeout:
+            what = {"on": "never answered", "off": "is still answering",
+                    "restart": "went down but has not come back yet" if went_down else "never went down"}
+            return False, el, f"{ip} {what.get(want, 'did not change')} after {fmt_wait(el)}."
+        if progress is not None and el - last_note >= 15:
+            last_note = el
+            progress(f"{ip}: waiting ({fmt_wait(el)}) ...")
+        if _pause(cancel, interval):
+            return False, time.monotonic() - t0, f"{ip}: stopped watching."
+
+
+def wake_and_wait(mac, ip=None, info=None, timeout=180, cancel=None, progress=None, ports=WAKE_PORTS):
+    """Wake-on-LAN that confirms: the magic packet goes out three times (a second apart - one lost broadcast
+    must not leave a machine asleep), then the machine is watched until it answers (host_answers: a ping,
+    or a TCP answer on a usual computer port). If DHCP hands it a new address - or none was known - the
+    neighbour table is watched for its MAC. Returns (ok, seconds, ip, message)."""
+    info = info or {}
+    mac = norm_mac(mac)
+    t0 = time.monotonic()
+    ok, msg = wake_on_lan(mac, info.get("ip"), info.get("mask"))
+    if not ok:
+        return False, 0.0, ip or "", msg
+    who = ip or mac
+    if progress is not None:
+        progress(f"{who}: wake-up packet sent - waiting for it to come up (up to {fmt_wait(timeout)}) ...")
+    for _ in range(2):
+        if _pause(cancel, 1.0):
+            return False, time.monotonic() - t0, ip or "", f"{who}: stopped."
+        wake_on_lan(mac, info.get("ip"), info.get("mask"))
+    last_note = 0.0
+    while True:
+        if cancel is not None and cancel.is_set():
+            return False, time.monotonic() - t0, ip or "", f"{who}: stopped watching."
+        if ip and host_answers(ip, ports):
+            el = time.monotonic() - t0
+            return True, el, ip, f"{ip} ({mac}) is AWAKE - it answered {fmt_wait(el)} after the wake-up packet."
+        try:
+            seen = {norm_mac(m): i for i, m in arp_table().items() if m}
+        except Exception:
+            seen = {}
+        other = seen.get(mac)
+        if other and other != ip and host_answers(other, ports):
+            el = time.monotonic() - t0
+            return True, el, other, (f"{other} ({mac}) is AWAKE - it answered {fmt_wait(el)} after the wake-up "
+                                     "packet" + (f" (it used to be {ip})" if ip else "") + ".")
+        el = time.monotonic() - t0
+        if el >= timeout:
+            return False, el, ip or "", (
+                f"{who} hasn't answered within {fmt_wait(el)}. Either it didn't wake - check that Wake-on-LAN is on "
+                "in its BIOS/UEFI and its network adapter ('Wake on Magic Packet'), that it's on a cable, and on "
+                "Windows that Fast Startup is off (it blocks waking from 'shut down') - or it is up but its "
+                "firewall drops pings and connections.")
+        if progress is not None and el - last_note >= 15:
+            last_note = el
+            progress(f"{who}: still asleep after {fmt_wait(el)} ...")
+        if _pause(cancel, 2.0):
+            return False, time.monotonic() - t0, ip or "", f"{who}: stopped watching."
+
+
+def wake_candidates(online=(), kinds=("Desktop", "Laptop", "Computer", "Server", "NAS")):
+    """Machines worth waking: ones the asset inventory has seen before, with a real (not randomised) MAC,
+    that are not online right now - exactly the ones a scan can't show, because they're off. Newest first."""
+    on = {norm_mac(m) for m in online if m}
+    out = []
+    for r in inventory_list(limit=5000):
+        mac = norm_mac(r.get("mac") or "") if r.get("mac") else ""
+        if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac) or mac in on or int(mac[:2], 16) & 2 \
+                or mac == "00:00:00:00:00:00":
+            continue
+        if kinds and (r.get("type") or "") not in kinds:
+            continue
+        out.append({"mac": mac, "ip": r.get("last_ip") or "", "label": r.get("label") or "", "type": r.get("type") or "",
+                    "last_seen": r.get("last_seen") or "", "owner": r.get("owner") or ""})
+    return out
+
+
+# ------------------------------------------------------------ stored Windows login for remote power
+POWER_CRED_FILE = os.path.join(os.path.expanduser("~"), ".netscout_power.json")
+POWER_PASS_ENV = "NETSCOUT_POWER_PASS"
+
+
+def power_cred_save(user, password):
+    """Remember ONE Windows admin login for remote power, so you type it once, ever (nobody has to remember
+    it afterwards). The password is sealed the same way as the e-mail password - Windows DPAPI, so the saved
+    value is useless to another account or PC; elsewhere the file's own 0600 permissions apply. An empty user
+    clears it. Returns True on success."""
+    try:
+        user = (user or "").strip()
+        if not user:
+            return power_cred_clear()
+        durable_write_json(POWER_CRED_FILE, {"user": user, "pass": _secret_seal(password or "", account="power")}, private=True)
+        return True
+    except OSError:
+        return False
+
+
+def power_cred_load():
+    """The saved (user, password), or ("", "") if none (or it was sealed by another account and can't be
+    opened here - then the GUI simply asks again). An environment password (NETSCOUT_POWER_PASS) wins, so a
+    shared build need never write it to disk."""
+    data = _load_json(POWER_CRED_FILE, {}) or {}
+    user = str(data.get("user") or "").strip()
+    if not user:
+        return "", ""
+    env = os.environ.get(POWER_PASS_ENV)
+    return user, (env if env is not None else _secret_open(data.get("pass") or ""))
+
+
+def power_cred_clear():
+    """Forget the saved login."""
+    try:
+        if os.path.exists(POWER_CRED_FILE):
+            os.remove(POWER_CRED_FILE)
+    except OSError:
+        pass
+    return True
+
+
+_WNET_ERR = {5: "Access denied - that login is not an administrator on the target PC.",
+             86: "Wrong password for the target PC.",
+             53: "The PC was not found on the network (is it on, and on this network?).",
+             67: "The PC isn't accepting file-sharing connections - turn on File and Printer Sharing on it.",
+             1219: "Windows already has another connection open to that PC - sign it out and retry.",
+             1326: "Wrong user name or password for the target PC.",
+             1327: "That account can't log on remotely (a blank password, or a logon restriction)."}
+
+
+def _win_connect(ip, user, password):
+    r"""Open an authenticated session to \\ip\IPC$ with an explicit login, through Windows' own networking
+    (WNetAddConnection2). The password is passed IN MEMORY - never on a command line, never stored by us.
+    Afterwards a 'shutdown /m \\ip' or 'query user /server:ip' in the same process authenticates as that
+    login, which is what makes a workgroup PC accept it. Returns (ok, message). Windows only; elsewhere a
+    no-op failure (the caller then just runs without it, as the current-user context)."""
+    if OS != "Windows":
+        return False, "a stored login is used only on Windows"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class NETRESOURCE(ctypes.Structure):
+            _fields_ = [("dwScope", wintypes.DWORD), ("dwType", wintypes.DWORD),
+                        ("dwDisplayType", wintypes.DWORD), ("dwUsage", wintypes.DWORD),
+                        ("lpLocalName", wintypes.LPWSTR), ("lpRemoteName", wintypes.LPWSTR),
+                        ("lpComment", wintypes.LPWSTR), ("lpProvider", wintypes.LPWSTR)]
+        mpr = ctypes.WinDLL("mpr", use_last_error=True)
+        nr = NETRESOURCE()
+        nr.dwType = 0                                   # RESOURCETYPE_ANY
+        nr.lpRemoteName = r"\\%s\IPC$" % ip
+        # a bare name is used as a LOCAL account on the target (ip\user), which is what a workgroup PC checks;
+        # a name that already carries its own domain (DOMAIN\user or user@domain) is left untouched
+        u = user if ("\\" in user or "@" in user) else ("%s\\%s" % (ip, user))
+        rc = int(mpr.WNetAddConnection2W(ctypes.byref(nr), password, u, 0))
+        if rc == 0:
+            return True, ""
+        return False, _WNET_ERR.get(rc, "Windows networking error %d while logging in to that PC." % rc)
+    except Exception as e:
+        return False, "could not open a session to that PC (%s)" % e
+
+
+def _win_disconnect(ip):
+    r"""Close the \\ip\IPC$ session opened by _win_connect. Best-effort; never raises."""
+    if OS != "Windows":
+        return
+    try:
+        import ctypes
+        ctypes.WinDLL("mpr", use_last_error=True).WNetCancelConnection2W(r"\\%s\IPC$" % ip, 0, True)
+    except Exception:
+        pass
+
+
+def shutdown_command(ip, action="off", method="windows", user="", delay=30, host_os=None, win_user=""):
     """The OS-standard command that asks a machine you administer to shut down. Returns (argv, error).
 
     Deliberately only routes where the TARGET checks your credentials itself: Windows refuses unless
@@ -7004,11 +12016,11 @@ def shutdown_command(ip, action="off", method="windows", user="", delay=30, host
     # silently coercing "on" into "off" (which would power a machine down when asked to bring it up).
     if action in ("on", "cycle", "soft") and method != "ipmi":
         return None, "powering on / cycling over the network is an IPMI-only action - use Wake-on-LAN for other devices"
-    valid = POWER_ACTIONS + (("on", "cycle", "soft") if method == "ipmi" else ())
+    valid = POWER_ACTIONS + (("on", "cycle", "soft", "status") if method == "ipmi" else ())
     action = action if action in valid else "off"
     if not re.fullmatch(r"[0-9A-Za-z.\-:]+", ip or ""):
         return None, "invalid address"
-    delay = max(0, min(int(delay or 0), 600))
+    delay = max(0, min(int(delay or 0), POWER_MAX_DELAY))
     if method == "windows":
         if host_os != "Windows":
             return None, "Windows remote shutdown can only be sent from a Windows PC - use SSH instead."
@@ -7021,11 +12033,25 @@ def shutdown_command(ip, action="off", method="windows", user="", delay=30, host
         # reaches a machine you administer with no password handling here. Windows-to-Windows only.
         if host_os != "Windows":
             return None, "WinRM remote shutdown can only be sent from a Windows PC - use SSH instead."
-        verb = {"off": "Stop-Computer", "restart": "Restart-Computer"}.get(action)
-        if verb is None:
-            return None, "WinRM can't cancel a pending shutdown - use the WINDOWS method for that."
+        # with a stored login, add -Credential; the password is read from the environment (NS_PWPASS) at run
+        # time, so it is never written on the command line
+        cred_pre = cred_arg = ""
+        if win_user:
+            cred_pre = ("$ns_u=$env:NS_PWUSER; $ns_p=ConvertTo-SecureString $env:NS_PWPASS -AsPlainText -Force; "
+                        "$ns_c=New-Object System.Management.Automation.PSCredential($ns_u,$ns_p); ")
+            cred_arg = " -Credential $ns_c"
+        if action == "cancel" or delay > 0:
+            # a delayed (or cancelled) shutdown runs Windows' own shutdown.exe ON the target through WinRM, so
+            # whoever sits there gets the same warning and countdown as with the WINDOWS method - and it can
+            # still be called back with CANCEL
+            inner = "shutdown.exe /a" if action == "cancel" else (
+                f"shutdown.exe {'/s' if action == 'off' else '/r'} /f /t {delay} /c "
+                "'NetScout: the network administrator is shutting this PC down. Save your work.'")
+            return (["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                     f"{cred_pre}Invoke-Command -ComputerName {ip}{cred_arg} -ScriptBlock {{ {inner} }}"], "")
+        verb = {"off": "Stop-Computer", "restart": "Restart-Computer"}[action]
         return (["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 f"{verb} -ComputerName {ip} -Force"], "")
+                 f"{cred_pre}{verb} -ComputerName {ip}{cred_arg} -Force"], "")
     if method == "ssh":
         if not re.fullmatch(r"[A-Za-z0-9._\-]{1,64}", user or ""):
             return None, "enter the user name to log in as (SSH)"
@@ -7040,11 +12066,31 @@ def shutdown_command(ip, action="off", method="windows", user="", delay=30, host
         # line (where it would show up in the process list), and never stored by NetScout.
         if not re.fullmatch(r"[A-Za-z0-9._\-]{1,64}", user or ""):
             return None, "enter the BMC user name to log in as (IPMI)"
-        act = {"off": "off", "restart": "reset", "on": "on", "cycle": "cycle", "soft": "soft"}.get(action)
+        act = {"off": "off", "restart": "reset", "on": "on", "cycle": "cycle", "soft": "soft",
+               "status": "status"}.get(action)
         if act is None:
             return None, "IPMI power is immediate - there is nothing to cancel."
         return (["ipmitool", "-I", "lanplus", "-H", ip, "-U", user, "-E", "chassis", "power", act], "")
     return None, f"unknown method {method!r}"
+
+
+def _power_fail_hint(method):
+    """What usually went wrong when a power command failed but printed no error we recognise - most often the
+    target was off/unreachable, or (on Windows) it returned no text. Always actionable, per method."""
+    return {
+        "windows": ("No usable reply from that PC. Usually it is off / unreachable, or it refuses remote "
+                    "shutdown. On the TARGET PC: allow File and Printer Sharing (and 'Remote Shutdown') through "
+                    "its firewall, be an administrator on it (same user + password, or a domain admin), and on a "
+                    "home / workgroup PC set LocalAccountTokenFilterPolicy=1 (HKLM\\...\\Policies\\System) so "
+                    "your admin rights work remotely. Or try the WINRM method."),
+        "winrm": ("WinRM did not answer. On the TARGET PC run 'Enable-PSRemoting -Force' as administrator, then on "
+                  "THIS PC trust it: Set-Item WSMan:\\localhost\\Client\\TrustedHosts -Value <ip>. You also "
+                  "need admin rights on the target. Or use the WINDOWS method instead."),
+        "ssh": ("No answer over SSH. Check the device is on and SSH is enabled, that you can log in as that user "
+                "with a key (ssh-copy-id), and that 'shutdown' is allowed without a password in sudoers."),
+        "ipmi": ("No answer from the server's management controller (BMC). Check its management IP, that "
+                 "IPMI-over-LAN is enabled, and the BMC user name and password."),
+    }.get(method, "The request failed - the device may be off, unreachable, or refusing the command.")
 
 
 def explain_power_result(out, method):
@@ -7085,11 +12131,11 @@ def explain_power_result(out, method):
     return ""
 
 
-def remote_power(ip, action="off", method="windows", user="", delay=30, secret=None):
+def remote_power(ip, action="off", method="windows", user="", delay=30, secret=None, win_user="", win_pass=""):
     """Ask a machine you administer to power off / restart (or cancel a pending one). Returns (ok, msg).
     `secret` is only ever the BMC password for the IPMI method, and is passed through the environment so
     it never appears on a command line or in NetScout's own state."""
-    argv, err = shutdown_command(ip, action, method, user, delay)
+    argv, err = shutdown_command(ip, action, method, user, delay, win_user=win_user)
     if not argv:
         return False, err
     if not shutil.which(argv[0]):
@@ -7097,25 +12143,46 @@ def remote_power(ip, action="off", method="windows", user="", delay=30, secret=N
     env = None
     if method == "ipmi" and secret is not None:
         env = dict(os.environ, IPMITOOL_PASSWORD=secret)
+    elif method == "winrm" and win_user:
+        env = dict(os.environ, NS_PWUSER=win_user, NS_PWPASS=win_pass or "")
+    # a stored Windows login (for a workgroup PC): authenticate to the target first, in memory, so that the
+    # plain 'shutdown /m \\ip' is accepted - then ALWAYS disconnect, whatever happens
+    connected = False
+    if method == "windows" and win_user:
+        ok_c, err_c = _win_connect(ip, win_user, win_pass)
+        if not ok_c:
+            if action != "status":
+                audit_log({"off": "power off", "restart": "restart", "cancel": "cancel"}.get(action, "power"),
+                          target=ip, method=method, command="(authenticate)", ok=False, detail=err_c)
+            return False, err_c
+        connected = True
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=25, env=env, **NOWIN)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=25, env=env, **NOWIN)
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         ok = r.returncode == 0
     except subprocess.TimeoutExpired:
         return False, "No answer in time - the device may be off or blocking the request."
     except OSError as e:
         return False, str(e)
+    finally:
+        if connected:
+            _win_disconnect(ip)
+    if action == "status":                  # a read-only question: answered, not logged as an action
+        if ok:
+            return True, f"{ip}: {out.splitlines()[-1] if out else 'no answer'}"
+        return False, explain_power_result(out, method) or (out[:200] or _power_fail_hint(method))
     verb = {"off": "power off", "restart": "restart", "cancel": "cancel", "on": "power on",
             "cycle": "power cycle", "soft": "graceful shutdown"}.get(action, "power")
+    # one plain-language reason, shown now AND written to the ACTION LOG so the log says why, not just "failed"
+    reason = "" if ok else (explain_power_result(out, method) or (out[:200] or _power_fail_hint(method)))
     # argv never carries the IPMI password (it is passed through the environment), so it is safe to record.
-    audit_log(verb, target=ip, method=method, command=argv, ok=ok,
-              detail="" if ok else (out[:200] or "failed"))
+    audit_log(verb, target=ip, method=method, command=argv, ok=ok, detail=reason)
     if ok:
         # IPMI (and a cancel) act at once; the delayed Windows/SSH routes are the only ones you can call back
         tail = "" if (method == "ipmi" or action == "cancel") else \
-               f" It happens in about {max(1, delay)} seconds - use CANCEL to stop it."
+            f" It happens {when_text(max(1, delay))} - use CANCEL to stop it."
         return True, f"{ip}: {verb} request accepted.{tail}"
-    return False, explain_power_result(out, method) or (out[:200] or "The request failed.")
+    return False, reason or _power_fail_hint(method)
 
 
 def parse_query_user(text):
@@ -7152,17 +12219,26 @@ def usage_verdict(sessions, load=None, idle_after=15):
     return "IDLE", "nobody signed in" + (f", load {load:.2f}" if load is not None else "")
 
 
-def remote_usage(ip, method="windows", user=""):
+def remote_usage(ip, method="windows", user="", win_user="", win_pass=""):
     """Check whether a machine is in use before powering it off. Returns (verdict, reason)."""
     if method == "windows":
         if OS != "Windows" or not shutil.which("query"):
             return "UNKNOWN", "checking a Windows PC's sessions needs NetScout running on Windows"
+        connected = False
+        if win_user:                       # a stored login: authenticate the same way the shutdown will
+            ok_c, err_c = _win_connect(ip, win_user, win_pass)
+            if not ok_c:
+                return "UNKNOWN", err_c
+            connected = True
         try:
-            r = subprocess.run(["query", "user", f"/server:{ip}"], capture_output=True, text=True,
+            r = subprocess.run(["query", "user", f"/server:{ip}"], capture_output=True, text=True, errors="replace",
                                timeout=15, **NOWIN)
             out = (r.stdout or "") + "\n" + (r.stderr or "")
         except (OSError, subprocess.TimeoutExpired):
             return "UNKNOWN", "no answer"
+        finally:
+            if connected:
+                _win_disconnect(ip)
         low = out.lower()
         if "no user exists" in low or "kein benutzer" in low:
             return usage_verdict([])
@@ -7477,7 +12553,7 @@ def apply_power_policy(ip, action, method, target_os, user="", idle_minutes=20, 
                 "powershell": "PowerShell ships with Windows - check you're on Windows"}.get(tool, "")
         return False, f"'{tool}' isn't available here" + (f" - {hint}." if hint else ".")
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=40, **NOWIN)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=40, **NOWIN)
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         ok = r.returncode == 0
     except subprocess.TimeoutExpired:
@@ -7622,17 +12698,237 @@ administer; the target authenticates every command.
     return files
 
 
+# ===================================================================== money: any currency, exact
+# POWER SAVER speaks every currency. Amounts are computed with Decimal - exact to the cent (or the yen, or
+# the fils) with no binary rounding drift - and shown with the currency's own number of decimals.
+# Converting between currencies uses the European Central Bank's daily reference rates (cached for the
+# day, kept for offline use); a currency the ECB doesn't quote still works, priced in that currency.
+CURRENCIES = {
+    "AED": ("UAE dirham", 2), "AFN": ("Afghan afghani", 2), "ALL": ("Albanian lek", 2), "AMD": ("Armenian dram", 2),
+    "AOA": ("Angolan kwanza", 2), "ARS": ("Argentine peso", 2), "AUD": ("Australian dollar", 2),
+    "AWG": ("Aruban florin", 2), "AZN": ("Azerbaijani manat", 2), "BAM": ("Bosnia-Herzegovina mark", 2),
+    "BBD": ("Barbados dollar", 2), "BDT": ("Bangladeshi taka", 2), "BGN": ("Bulgarian lev", 2),
+    "BHD": ("Bahraini dinar", 3), "BIF": ("Burundian franc", 0), "BMD": ("Bermudian dollar", 2),
+    "BND": ("Brunei dollar", 2), "BOB": ("Bolivian boliviano", 2), "BRL": ("Brazilian real", 2),
+    "BSD": ("Bahamian dollar", 2), "BTN": ("Bhutanese ngultrum", 2), "BWP": ("Botswana pula", 2),
+    "BYN": ("Belarusian ruble", 2), "BZD": ("Belize dollar", 2), "CAD": ("Canadian dollar", 2),
+    "CDF": ("Congolese franc", 2), "CHF": ("Swiss franc", 2), "CLP": ("Chilean peso", 0), "CNY": ("Chinese yuan", 2),
+    "COP": ("Colombian peso", 2), "CRC": ("Costa Rican colon", 2), "CUP": ("Cuban peso", 2),
+    "CVE": ("Cape Verdean escudo", 2), "CZK": ("Czech koruna", 2), "DJF": ("Djiboutian franc", 0),
+    "DKK": ("Danish krone", 2), "DOP": ("Dominican peso", 2), "DZD": ("Algerian dinar", 2),
+    "EGP": ("Egyptian pound", 2), "ERN": ("Eritrean nakfa", 2), "ETB": ("Ethiopian birr", 2), "EUR": ("Euro", 2),
+    "FJD": ("Fiji dollar", 2), "FKP": ("Falkland Islands pound", 2), "GBP": ("Pound sterling", 2),
+    "GEL": ("Georgian lari", 2), "GHS": ("Ghanaian cedi", 2), "GIP": ("Gibraltar pound", 2),
+    "GMD": ("Gambian dalasi", 2), "GNF": ("Guinean franc", 0), "GTQ": ("Guatemalan quetzal", 2),
+    "GYD": ("Guyanese dollar", 2), "HKD": ("Hong Kong dollar", 2), "HNL": ("Honduran lempira", 2),
+    "HTG": ("Haitian gourde", 2), "HUF": ("Hungarian forint", 2), "IDR": ("Indonesian rupiah", 2),
+    "ILS": ("Israeli new shekel", 2), "INR": ("Indian rupee", 2), "IQD": ("Iraqi dinar", 3), "IRR": ("Iranian rial", 2),
+    "ISK": ("Icelandic krona", 0), "JMD": ("Jamaican dollar", 2), "JOD": ("Jordanian dinar", 3),
+    "JPY": ("Japanese yen", 0), "KES": ("Kenyan shilling", 2), "KGS": ("Kyrgyzstani som", 2),
+    "KHR": ("Cambodian riel", 2), "KMF": ("Comorian franc", 0), "KPW": ("North Korean won", 2),
+    "KRW": ("South Korean won", 0), "KWD": ("Kuwaiti dinar", 3), "KYD": ("Cayman Islands dollar", 2),
+    "KZT": ("Kazakhstani tenge", 2), "LAK": ("Lao kip", 2), "LBP": ("Lebanese pound", 2), "LKR": ("Sri Lankan rupee", 2),
+    "LRD": ("Liberian dollar", 2), "LSL": ("Lesotho loti", 2), "LYD": ("Libyan dinar", 3), "MAD": ("Moroccan dirham", 2),
+    "MDL": ("Moldovan leu", 2), "MGA": ("Malagasy ariary", 2), "MKD": ("Macedonian denar", 2),
+    "MMK": ("Myanmar kyat", 2), "MNT": ("Mongolian togrog", 2), "MOP": ("Macanese pataca", 2),
+    "MRU": ("Mauritanian ouguiya", 2), "MUR": ("Mauritian rupee", 2), "MVR": ("Maldivian rufiyaa", 2),
+    "MWK": ("Malawian kwacha", 2), "MXN": ("Mexican peso", 2), "MYR": ("Malaysian ringgit", 2),
+    "MZN": ("Mozambican metical", 2), "NAD": ("Namibian dollar", 2), "NGN": ("Nigerian naira", 2),
+    "NIO": ("Nicaraguan cordoba", 2), "NOK": ("Norwegian krone", 2), "NPR": ("Nepalese rupee", 2),
+    "NZD": ("New Zealand dollar", 2), "OMR": ("Omani rial", 3), "PAB": ("Panamanian balboa", 2),
+    "PEN": ("Peruvian sol", 2), "PGK": ("Papua New Guinean kina", 2), "PHP": ("Philippine peso", 2),
+    "PKR": ("Pakistani rupee", 2), "PLN": ("Polish zloty", 2), "PYG": ("Paraguayan guarani", 0),
+    "QAR": ("Qatari riyal", 2), "RON": ("Romanian leu", 2), "RSD": ("Serbian dinar", 2), "RUB": ("Russian ruble", 2),
+    "RWF": ("Rwandan franc", 0), "SAR": ("Saudi riyal", 2), "SBD": ("Solomon Islands dollar", 2),
+    "SCR": ("Seychelles rupee", 2), "SDG": ("Sudanese pound", 2), "SEK": ("Swedish krona", 2),
+    "SGD": ("Singapore dollar", 2), "SHP": ("Saint Helena pound", 2), "SLE": ("Sierra Leonean leone", 2),
+    "SOS": ("Somali shilling", 2), "SRD": ("Surinamese dollar", 2), "SSP": ("South Sudanese pound", 2),
+    "STN": ("Sao Tome and Principe dobra", 2), "SVC": ("Salvadoran colon", 2), "SYP": ("Syrian pound", 2),
+    "SZL": ("Swazi lilangeni", 2), "THB": ("Thai baht", 2), "TJS": ("Tajikistani somoni", 2),
+    "TMT": ("Turkmenistan manat", 2), "TND": ("Tunisian dinar", 3), "TOP": ("Tongan pa'anga", 2),
+    "TRY": ("Turkish lira", 2), "TTD": ("Trinidad and Tobago dollar", 2), "TWD": ("New Taiwan dollar", 2),
+    "TZS": ("Tanzanian shilling", 2), "UAH": ("Ukrainian hryvnia", 2), "UGX": ("Ugandan shilling", 0),
+    "USD": ("US dollar", 2), "UYU": ("Uruguayan peso", 2), "UZS": ("Uzbekistani som", 2),
+    "VES": ("Venezuelan bolivar", 2), "VND": ("Vietnamese dong", 0), "VUV": ("Vanuatu vatu", 0),
+    "WST": ("Samoan tala", 2), "XAF": ("Central African CFA franc", 0), "XCD": ("East Caribbean dollar", 2),
+    "XCG": ("Caribbean guilder", 2), "XOF": ("West African CFA franc", 0), "XPF": ("CFP franc", 0),
+    "YER": ("Yemeni rial", 2), "ZAR": ("South African rand", 2), "ZMW": ("Zambian kwacha", 2),
+    "ZWG": ("Zimbabwe gold", 2)}
+FX_FILE = os.path.join(os.path.expanduser("~"), ".netscout_fx.json")
+FX_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+FX_MAX_AGE_HOURS = 12            # the ECB publishes once per working day, around 16:00 CET
+
+
+def currency_choices():
+    """'CHF - Swiss franc' strings for a picker, most-used first, then A-Z."""
+    top = ["CHF", "EUR", "USD", "GBP"]
+    rest = sorted(c for c in CURRENCIES if c not in top)
+    return [f"{c} - {CURRENCIES[c][0]}" for c in top + rest]
+
+
+def currency_code(text, default="CHF"):
+    """'eur', 'EUR - Euro', 'Euro' -> 'EUR'. Unknown three-letter codes are accepted as given (a new ISO
+    code still prices correctly in itself); anything else falls back to `default`."""
+    t = str(text or "").strip()
+    m = re.match(r"^([A-Za-z]{3})\b", t)
+    if m and (m.group(1).upper() in CURRENCIES or len(t) == 3):
+        return m.group(1).upper()
+    low = t.lower()
+    for code, (name, _d) in CURRENCIES.items():
+        if low and low == name.lower():
+            return code
+    return default
+
+
+def currency_places(code):
+    return CURRENCIES.get(str(code or "").upper(), ("", 2))[1]
+
+
+def to_decimal(x, default="0"):
+    """A Decimal from user text or a number - '0,29' and '0.29' both work; floats go via their shortest repr."""
+    try:
+        if isinstance(x, decimal.Decimal):
+            return x
+        if isinstance(x, float):
+            return decimal.Decimal(repr(x))
+        return decimal.Decimal(str(x).strip().replace("'", "").replace(" ", "").replace(",", "."))
+    except (decimal.InvalidOperation, ValueError, TypeError):
+        return decimal.Decimal(default)
+
+
+def round_money(amount, code, places=None):
+    places = currency_places(code) if places is None else places
+    q = decimal.Decimal(1).scaleb(-places)
+    return to_decimal(amount).quantize(q, rounding=decimal.ROUND_HALF_UP)
+
+
+def fmt_money(amount, code, places=None):
+    """'1'234.56 CHF' - the currency's own decimals (0 for JPY, 3 for KWD); small amounts get up to 4
+    decimals so an hourly figure of a few rappen doesn't round away to nothing."""
+    a = to_decimal(amount)
+    if places is None:
+        places = currency_places(code)
+        if a != 0 and abs(a) < 1:
+            places = max(places, 4)
+    v = round_money(a, code, places)
+    txt = f"{v:,.{places}f}".replace(",", "'")
+    return f"{txt} {code}"
+
+
+def fx_rates(refresh=False, timeout=6.0, fetch=None):
+    """The ECB's daily euro reference rates: {"base": "EUR", "date", "rates": {code: "rate"}, "source",
+    "stale"}. Read from the day's cache when fresh, downloaded otherwise, and the last good copy is used
+    when offline ("stale": True). {} if there has never been a copy."""
+    cached = durable_read_json(FX_FILE, {})
+    age_ok = False
+    try:
+        age_ok = cached.get("fetched") and (time.time() - float(cached["fetched"])) < FX_MAX_AGE_HOURS * 3600
+    except (TypeError, ValueError):
+        age_ok = False
+    if cached.get("rates") and age_ok and not refresh:
+        return dict(cached, stale=False)
+    try:
+        if fetch is not None:
+            xml = fetch()
+        else:
+            req = urllib.request.Request(FX_URL, headers={"User-Agent": "NetScout"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                xml = r.read(200000).decode("utf-8", "replace")
+        rates = {c.upper(): v for c, v in re.findall(r"currency=['\"]([A-Za-z]{3})['\"]\s+rate=['\"]([0-9.]+)['\"]", xml)}
+        day = re.search(r"time=['\"](\d{4}-\d{2}-\d{2})['\"]", xml)
+        if len(rates) < 5:
+            raise ValueError("no rates in the ECB answer")
+        data = {"base": "EUR", "date": day.group(1) if day else "", "rates": rates, "source": "ECB",
+                "fetched": time.time()}
+        try:
+            durable_write_json(FX_FILE, data, private=False)
+        except OSError:
+            pass
+        return dict(data, stale=False)
+    except Exception:
+        if cached.get("rates"):
+            return dict(cached, stale=True)
+        return {}
+
+
+def fx_convert(amount, frm, to, rates=None):
+    """`amount` in currency `frm` -> currency `to` at the ECB reference rate (Decimal), or None when the
+    rate isn't known (the ECB quotes ~30 major currencies against the euro)."""
+    frm, to = str(frm).upper(), str(to).upper()
+    a = to_decimal(amount)
+    if frm == to:
+        return a
+    table = dict((rates or {}).get("rates") or {})
+    table["EUR"] = "1"
+    if frm not in table or to not in table:
+        return None
+    return a / to_decimal(table[frm]) * to_decimal(table[to])
+
+
+SAVER_FILE = os.path.join(os.path.expanduser("~"), ".netscout_saver.json")
+SAVER_DEFAULTS = {"currency": "CHF", "price_kwh": "0.29", "watts": "auto", "hours_per_day": 14, "days_per_year": 250}
+
+
+def saver_settings_load():
+    s = dict(SAVER_DEFAULTS)
+    s.update({k: v for k, v in durable_read_json(SAVER_FILE, {}).items() if k in SAVER_DEFAULTS})
+    s["currency"] = currency_code(s["currency"])
+    return s
+
+
+def saver_settings_save(settings):
+    s = dict(SAVER_DEFAULTS)
+    s.update({k: v for k, v in (settings or {}).items() if k in SAVER_DEFAULTS})
+    s["currency"] = currency_code(s["currency"])
+    s["price_kwh"] = str(to_decimal(s["price_kwh"], SAVER_DEFAULTS["price_kwh"]))
+    _save_json_atomic(SAVER_FILE, s)
+    return s
+
+
 # how much a left-on machine costs, so the savings are concrete. Defaults are documented and overridable.
-IDLE_WATTS = 50            # a typical desktop/laptop left on but idle (screen may be off)
+IDLE_WATTS = 50            # a typical office desktop left on but idle (screen off) - also the 'all machines' default
+IDLE_WATTS_BY_TYPE = {"Desktop": 50, "Laptop": 12, "Computer": 40, "Server": 90}   # watts="auto" uses these
+IDLE_WATTS_OTHER = 30
 DEFAULT_PRICE_KWH = 0.29   # CHF per kWh, a representative Swiss commercial rate (override per site)
 AFTER_HOURS = 14           # hours/day a machine is left on outside a 9-hour working day (nights ~ weekends avg)
 
 
-def power_saver_report(devs, idle_ips=None, watts=IDLE_WATTS, hours_per_day=AFTER_HOURS,
-                       price_kwh=DEFAULT_PRICE_KWH, currency="CHF", days_per_year=250):
-    """Estimate the power wasted by machines left on after hours, and what a policy would save. Pure.
-    `idle_ips`: addresses NetScout actually found idle (optional - sharpens the list). Returns a dict with
-    totals and per-device rows; power_saver_lines() renders it. Figures are clearly estimates."""
+def idle_watts(dev, watts="auto"):
+    """Idle draw for one machine (Decimal W): the number given, or with 'auto' the typical figure for its
+    type - a laptop idles at a fraction of a desktop, so one flat figure over- or under-states the bill."""
+    if watts not in (None, "", "auto"):
+        w = to_decimal(watts, str(IDLE_WATTS))
+        if w > 0:
+            return w
+    return decimal.Decimal(IDLE_WATTS_BY_TYPE.get(dev.get("type"), IDLE_WATTS_OTHER))
+
+
+def power_saver_report(devs, idle_ips=None, watts="auto", hours_per_day=AFTER_HOURS,
+                       price_kwh=DEFAULT_PRICE_KWH, currency="CHF", days_per_year=250, price_currency=None,
+                       rates=None):
+    """Estimate the power wasted by machines left on after hours, and what a policy would save. Pure apart
+    from an exchange-rate lookup when `price_currency` differs from `currency`.
+
+    Money is exact (Decimal) in any ISO currency. `price_kwh` is quoted in `price_currency` (default: the
+    display `currency`); when the two differ it is converted at the ECB reference rate (`rates` = an
+    fx_rates() result, fetched if not given) - or, with no rate for that pair, the report stays in the
+    price's own currency and says so. `idle_ips`: addresses NetScout actually found idle (optional).
+    Returns totals per hour / night / week / month / year, per device and per device type."""
+    currency = currency_code(currency)
+    price_currency = currency_code(price_currency or currency)
+    price = to_decimal(price_kwh, str(DEFAULT_PRICE_KWH))
+    fx = None
+    if price_currency != currency:
+        rates = fx_rates() if rates is None else rates
+        conv = fx_convert(price, price_currency, currency, rates)
+        if conv is None:
+            fx = {"error": f"no exchange rate for {price_currency} -> {currency}; shown in {price_currency}"}
+            currency = price_currency
+        else:
+            fx = {"from": price_currency, "to": currency, "rate": str(round(conv / price, 6)) if price else "",
+                  "date": (rates or {}).get("date", ""), "stale": bool((rates or {}).get("stale"))}
+            price = conv
+    hours, days = to_decimal(hours_per_day, str(AFTER_HOURS)), to_decimal(days_per_year, "250")
     rows = []
     for d in devs or []:
         if not power_methods(d):
@@ -7641,39 +12937,77 @@ def power_saver_report(devs, idle_ips=None, watts=IDLE_WATTS, hours_per_day=AFTE
         idle = None if idle_ips is None else (ip in set(idle_ips))
         if idle is False:
             continue                      # known to be in use - don't count it
-        kwh_day = watts * hours_per_day / 1000.0
+        w = idle_watts(d, watts)
+        cost_hour = w / 1000 * price
+        cost_year = cost_hour * hours * days
         rows.append({
-            "ip": ip, "label": (d.get("label") or d.get("type") or "")[:40],
-            "method": (power_methods(d) or ["-"])[0],
-            "idle": idle,
-            "kwh_year": round(kwh_day * days_per_year, 1),
-            "cost_year": round(kwh_day * days_per_year * price_kwh, 2),
+            "ip": ip, "label": (d.get("label") or d.get("type") or "")[:40], "type": d.get("type") or "",
+            "method": (power_methods(d) or ["-"])[0], "idle": idle, "watts": float(w),
+            "kwh_year": float(round(w / 1000 * hours * days, 1)),
+            "cost_hour": str(cost_hour), "cost_year_exact": str(cost_year),
+            "cost_year": float(round_money(cost_year, currency)),
         })
-    total_kwh = round(sum(r["kwh_year"] for r in rows), 1)
-    total_cost = round(sum(r["cost_year"] for r in rows), 2)
+    rows.sort(key=lambda r: to_decimal(r["cost_year_exact"]), reverse=True)
+    per_hour = sum((to_decimal(r["cost_hour"]) for r in rows), decimal.Decimal(0))
+    per_year = per_hour * hours * days
+    by_type = {}
+    for r in rows:
+        t = by_type.setdefault(r["type"] or "Other", {"machines": 0, "watts": r["watts"], "cost_year_exact": "0"})
+        t["machines"] += 1
+        t["cost_year_exact"] = str(to_decimal(t["cost_year_exact"]) + to_decimal(r["cost_year_exact"]))
     return {
-        "rows": sorted(rows, key=lambda r: r["cost_year"], reverse=True),
-        "machines": len(rows), "total_kwh_year": total_kwh, "total_cost_year": total_cost,
-        "currency": currency, "watts": watts, "hours_per_day": hours_per_day,
-        "price_kwh": price_kwh, "days_per_year": days_per_year,
+        "rows": rows, "machines": len(rows),
+        "total_kwh_year": float(round(sum((idle_watts({"type": r["type"]}, watts) for r in rows), decimal.Decimal(0))
+                                      / 1000 * hours * days, 1)),
+        "total_cost_year": float(round_money(per_year, currency)),
+        "per": {"hour": str(per_hour), "night": str(per_hour * hours), "week": str(per_year * 7 / 365),
+                "month": str(per_year / 12), "year": str(per_year)},
+        "by_type": by_type, "currency": currency, "price_kwh": float(price), "price_exact": str(price),
+        "price_currency": price_currency, "fx": fx, "watts": watts, "hours_per_day": hours_per_day,
+        "days_per_year": days_per_year,
     }
 
 
 def power_saver_lines(report):
-    """Readable POWER SAVER report."""
+    """Readable POWER SAVER report - exact money in the chosen currency, from per hour to per year."""
     r = report
     cur = r["currency"]
-    out = ["POWER SAVER - estimated waste from machines left on after hours", "",
-           f"{r['machines']} machine(s) a power policy could reach and that aren't known to be in use.",
-           f"Estimated waste: {r['total_kwh_year']:.0f} kWh/year  =  {r['total_cost_year']:.0f} {cur}/year.",
-           f"(assuming {r['watts']} W idle, {r['hours_per_day']} h/day after hours, "
-           f"{r['days_per_year']} days/year, {r['price_kwh']:.2f} {cur}/kWh - adjust to your site)", ""]
+    per = r.get("per") or {}
+    m = (lambda k: fmt_money(per.get(k, "0"), cur))
+    out = ["POWER SAVER - what machines left on after hours cost", "",
+           f"{r['machines']} machine(s) a power policy could reach and that aren't known to be in use.", ""]
+    if r["machines"]:
+        out += ["Left on, together they cost:",
+                f"   per hour            {m('hour')}",
+                f"   per night ({r['hours_per_day']} h)    {m('night')}",
+                f"   per week            {m('week')}",
+                f"   per month           {m('month')}",
+                f"   per year            {m('year')}   ({r['total_kwh_year']:.1f} kWh/year)", ""]
+    w = r.get("watts")
+    wtxt = (f"{w} W per machine" if w not in (None, "", "auto") else
+            "typical idle power per type (desktop 50 W, laptop 12 W, PC 40 W, server 90 W)")
+    out.append(f"(assuming {wtxt},")
+    out.append(f" {r['hours_per_day']} h/day after hours, {r['days_per_year']} days/year, "
+               f"{fmt_money(r.get('price_exact', r['price_kwh']), cur)}/kWh - adjust to your site)")
+    fx = r.get("fx") or {}
+    if fx.get("error"):
+        out.append(f"Exchange rate unavailable: {fx['error']}.")
+    elif fx.get("rate"):
+        out.append(f"Price converted from {fx['from']} at the ECB reference rate"
+                   + (f" of {fx['date']}" if fx.get("date") else "") + f": 1 {fx['from']} = {fx['rate']} {fx['to']}"
+                   + (" (last saved rate - offline)" if fx.get("stale") else "") + ".")
     if r["rows"]:
-        out.append(f"{'IP':<16}{'DEVICE':<34}{'VIA':<8}{'kWh/yr':>8}{'  ' + cur + '/yr':>10}")
+        out += ["", f"{'IP':<16}{'DEVICE':<30}{'VIA':<8}{'W':>5}{'kWh/yr':>9}{'  ' + cur + '/h':>13}{'  ' + cur + '/yr':>14}"]
         for row in r["rows"]:
             tag = "" if row["idle"] is None else (" (idle now)" if row["idle"] else "")
-            out.append(f"{row['ip']:<16}{(row['label'] + tag)[:32]:<34}{row['method']:<8}"
-                       f"{row['kwh_year']:>8.0f}{row['cost_year']:>10.0f}")
+            out.append(f"{row['ip']:<16}{(row['label'] + tag)[:28]:<30}{row['method']:<8}{row['watts']:>5.0f}"
+                       f"{row['kwh_year']:>9.0f}{fmt_money(row['cost_hour'], cur, 4).rsplit(' ', 1)[0]:>13}"
+                       f"{fmt_money(row['cost_year_exact'], cur).rsplit(' ', 1)[0]:>14}")
+        if len(r.get("by_type") or {}) > 1:
+            out.append("")
+            out.append("By type: " + ", ".join(f"{t['machines']} x {k} = {fmt_money(t['cost_year_exact'], cur)}/yr"
+                                               for k, t in sorted(r["by_type"].items(),
+                                                                  key=lambda kv: -to_decimal(kv[1]["cost_year_exact"]))))
     out += ["", "Apply 'Sleep when idle' and 'Shut down after hours' from POWER POLICY to recover this,",
             "or hand out the deployment pack to set the whole fleet at once. Every change is reversible."]
     return out
@@ -7822,8 +13156,9 @@ def mdns_absorb(found, src, records):
                     k, v = t.split("=", 1)
                     kv[k.lower()] = v.strip()
             rec["txt"].update({k: v for k, v in kv.items() if k in ("model", "md", "ty", "fn", "am", "usb_mdl",
-                                                                     "usb_mfg", "manufacturer", "product")})
-            for k in ("model", "am", "md", "ty", "usb_mdl", "product"):
+                                                                     "usb_mfg", "manufacturer", "product", "rpmd",
+                                                                     "ci", "vendor", "board", "project_name")})
+            for k in ("rpmd", "model", "am", "md", "ty", "usb_mdl", "product"):
                 if kv.get(k) and not rec["model"]:
                     rec["model"] = kv[k][:60]
     return found
@@ -8158,7 +13493,7 @@ def _default_resolver():
     except Exception:
         pass
     try:
-        m = re.search(rf"^nameserver\s+({IPV4})", open("/etc/resolv.conf").read(), re.M)
+        m = re.search(rf"^nameserver\s+({IPV4})", open("/etc/resolv.conf", encoding="utf-8", errors="replace").read(), re.M)
         if m:
             return m.group(1)
     except OSError:
@@ -9122,6 +14457,3559 @@ def security_audit(devices, aps=None, info=None, extra_findings=None):
     return grade_findings(findings)      # one shared A-F scorer for the passive audit and the active scans
 
 
+_AUDIT_SEV_MAP = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low", "INFO": "info"}
+
+
+def _finding_category(title):
+    t = (title or "").lower()
+    if "password" in t or "default" in t:
+        return "credentials"
+    if "wifi" in t or "wps" in t or "encryption" in t or "pmf" in t or "wireless" in t:
+        return "wireless"
+    if "vulnerab" in t or "outdated" in t or "end-of-life" in t or "end of life" in t or "cve" in t:
+        return "vulnerability"
+    if "firewall" in t or "spoof" in t or "impersonat" in t or "rogue" in t or "conflict" in t or "duplicate" in t:
+        return "network"
+    if "new" in t and "device" in t:
+        return "asset"
+    return "exposure"
+
+
+def _finding_confidence(title):
+    """How sure the finding is, independent of how bad it is. An observed open port is near-certain; a
+    'might still have its default password' is a heuristic guess; a banner-based 'known-vulnerable' is
+    suspected. Keeps NetScout from ever calling a guess 'confirmed'."""
+    t = (title or "").lower()
+    if "may still have" in t or "default password" in t:
+        return 40          # unverified - a device-type heuristic, not an observation
+    if "vulnerab" in t or "outdated" in t or "end-of-life" in t or "end of life" in t:
+        return 65          # suspected - from a banner / version string (never "confirmed")
+    if "new" in t and "device" in t:
+        return 70          # suspected - it's genuinely new, but not necessarily a problem
+    return 92              # confirmed - an actually-observed open port, conflict or WiFi state
+
+
+def findings_from_audit(result, source="security_audit"):
+    """Convert a security_audit() result into structured Findings (independent severity + confidence, stable
+    dedup id). The audit stays the single source of the rules; this only reshapes its output for the pipeline."""
+    out = []
+    for f in (result or {}).get("findings", []):
+        sev = _AUDIT_SEV_MAP.get(str(f.get("severity", "")).upper(), "medium")
+        detail = f.get("detail", "")
+        out.append(Finding(category=_finding_category(f.get("title", "")), title=f.get("title", "Issue"),
+                           asset=(f.get("where") or "network"), severity=sev,
+                           confidence=_finding_confidence(f.get("title", "")), description=detail,
+                           evidence=[detail] if detail else [], source=source, remediation=f.get("fix", "")))
+    return out
+
+
+def assess_network(devices, aps=None, info=None, manager=None, extra_findings=None):
+    """Run the defensive, read-only security audit on what a scan already gathered, reshape its findings into
+    the structured pipeline, and (if a manager is given) ingest them - deduplicated and persisted. Returns
+    (audit_result, new_finding_count). Touches no network itself; all data comes from the caller's scan."""
+    result = security_audit(devices, aps=aps, info=info, extra_findings=extra_findings)
+    findings = findings_from_audit(result)
+    n_new = manager.ingest_many(findings) if manager is not None else 0
+    posture_mark("secops")
+    return result, n_new
+
+
+# =====================================================================================================
+# NetScout 2.0 — VULNERABILITY INTELLIGENCE (Phase 2)
+# Software seen on your devices (service banners, the HTTP Server header) -> CPE (vendor:product) ->
+# CVEs from the NVD with their affected VERSION RANGES -> matched locally against the version observed ->
+# cross-checked against CISA's Known Exploited Vulnerabilities catalog. Online when the network allows,
+# cached on disk, never failing closed when offline (a feed file can also be imported by hand).
+# Honesty rules (spec §5): a banner can lie or be back-patched, so a banner match is at most SUSPECTED;
+# nothing becomes CONFIRMED until an administrator verifies it; no version -> no CVE claim.
+# =====================================================================================================
+
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+VULN_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".netscout_vulncache")
+VULN_MAX_AGE_H = {"kev": 24, "nvd": 24 * 7}           # refresh KEV daily, a product's CVE list weekly
+VULN_ONLINE = True                                     # the administrator chose: online + offline cache
+BANNER_PORTS = (21, 22, 25, 80, 110, 143, 443, 587, 8080, 8443)
+
+# what a banner says -> (cpe vendor, cpe product, friendly name). Regex group 1 = the version.
+SOFTWARE_PATTERNS = [
+    (r"OpenSSH[_-](\d+\.\d+(?:p\d+)?)", "openbsd", "openssh", "OpenSSH"),
+    (r"Apache/(\d+\.\d+\.\d+)", "apache", "http_server", "Apache httpd"),
+    (r"nginx/(\d+\.\d+\.\d+)", "f5", "nginx", "nginx"),
+    (r"Microsoft-IIS/(\d+\.\d+)", "microsoft", "internet_information_services", "Microsoft IIS"),
+    (r"lighttpd/(\d+\.\d+\.\d+)", "lighttpd", "lighttpd", "lighttpd"),
+    (r"vsFTPd (\d+\.\d+\.\d+)", "beasts", "vsftpd", "vsftpd"),
+    (r"ProFTPD (\d+\.\d+\.\d+[a-z]?)", "proftpd", "proftpd", "ProFTPD"),
+    (r"Exim (\d+\.\d+(?:\.\d+)?)", "exim", "exim", "Exim"),
+    (r"OpenSSL/(\d+\.\d+\.\d+[a-z]?)", "openssl", "openssl", "OpenSSL"),
+    (r"dropbear[_-](\d{4}\.\d+)", "dropbear_ssh_project", "dropbear_ssh", "Dropbear SSH"),
+    (r"Postfix", None, None, None),                    # recognised, but never versioned in a banner
+]
+
+
+def _vtok(v):
+    """'7.2p2' -> comparable tokens ((0,7),(0,2),(1,'p'),(0,2)). Numbers compare as numbers, letters as text,
+    and a number always sorts before text, so mixed versions never raise."""
+    out = []
+    for part in re.findall(r"\d+|[A-Za-z]+", str(v or "")):
+        out.append((0, int(part)) if part.isdigit() else (1, part.lower()))
+    return tuple(out)
+
+
+def version_cmp(a, b):
+    ta, tb = _vtok(a), _vtok(b)
+    n = max(len(ta), len(tb))
+    ta += ((0, 0),) * (n - len(ta))
+    tb += ((0, 0),) * (n - len(tb))
+    return (ta > tb) - (ta < tb)
+
+
+def version_in_range(version, start_incl=None, start_excl=None, end_incl=None, end_excl=None):
+    """NVD-style affected range check. All bounds optional; a version with no bounds at all only matches an
+    exact CPE (handled by the caller)."""
+    if not version:
+        return False
+    if start_incl and version_cmp(version, start_incl) < 0:
+        return False
+    if start_excl and version_cmp(version, start_excl) <= 0:
+        return False
+    if end_incl and version_cmp(version, end_incl) > 0:
+        return False
+    if end_excl and version_cmp(version, end_excl) >= 0:
+        return False
+    return True
+
+
+def software_from_banner(banner):
+    """[{vendor, product, name, version}] for every piece of software a banner names WITH a version. A
+    banner that names software without a version yields nothing - no version, no CVE claim."""
+    out = []
+    for rx, vendor, product, name in SOFTWARE_PATTERNS:
+        if not vendor:
+            continue
+        m = re.search(rx, banner or "", re.I)
+        if m:
+            out.append({"vendor": vendor, "product": product, "name": name, "version": m.group(1)})
+    return out
+
+
+def software_inventory(dev, banners=None):
+    """Software observed on one device: from port banners ({port: banner}) and its HTTP Server header.
+    Each item records WHERE it was seen (the evidence) and that it came from a banner (so at most
+    'suspected'). De-duplicated by product+version."""
+    seen, out = set(), []
+    sources = [(p, b) for p, b in sorted((banners or {}).items()) if b]
+    srv = ((dev or {}).get("http") or {}).get("server") if isinstance((dev or {}).get("http"), dict) else ""
+    if srv:
+        sources.append(("http-header", srv))
+    for where, text in sources:
+        for sw in software_from_banner(text):
+            key = (sw["vendor"], sw["product"], sw["version"])
+            if key in seen:
+                continue
+            seen.add(key)
+            sw.update(source="banner", evidence=f"port {where}: {text}"[:160])
+            out.append(sw)
+    return out
+
+
+def collect_banners(devices, cancel=None, ports=BANNER_PORTS):
+    """{ip: {port: banner}} for the service ports each device already showed open. Only ports the scan
+    found open are touched, one short read each - the same thing the device would say to any client."""
+    jobs = [(d["ip"], p) for d in devices or [] if d.get("ip") for p in (d.get("ports") or []) if p in ports]
+    out = {}
+    if not jobs:
+        return out
+    with cf.ThreadPoolExecutor(min(32, len(jobs))) as ex:
+        futs = {ex.submit(grab_banner, ip, p): (ip, p) for ip, p in jobs}
+        for f in cf.as_completed(futs):
+            if cancel is not None and cancel.is_set():
+                break
+            ip, p = futs[f]
+            try:
+                b = f.result()
+            except Exception:
+                b = ""
+            if b:
+                out.setdefault(ip, {})[p] = b
+    return out
+
+
+# ---------------------------------------------------------------- feeds: online + offline cache
+def _vuln_cache_path(name):
+    return os.path.join(VULN_CACHE_DIR, re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".json")
+
+
+def vuln_cache_read(name):
+    """(data, fetched_epoch) from the cache, or (None, 0)."""
+    rec = _load_json(_vuln_cache_path(name), {}) or {}
+    return rec.get("data"), float(rec.get("fetched", 0) or 0)
+
+
+def vuln_cache_write(name, data):
+    os.makedirs(VULN_CACHE_DIR, exist_ok=True)
+    durable_write_json(_vuln_cache_path(name), {"fetched": time.time(), "data": data})
+
+
+def vuln_fetch(url, name, max_age_h=24, refresh=False, timeout=20, headers=None):
+    """A JSON feed, preferring a fresh cache, then the network, then a stale cache - never failing closed.
+    Returns (data, source) where source is 'cache', 'online', 'stale-cache' or 'none'."""
+    data, fetched = vuln_cache_read(name)
+    fresh = data is not None and (time.time() - fetched) < max_age_h * 3600
+    if fresh and not refresh:
+        return data, "cache"
+    if VULN_ONLINE:
+        try:
+            h = {"User-Agent": "NetScout (defensive vulnerability check)", "Accept": "application/json"}
+            h.update(headers or {})
+            req = urllib.request.Request(url, headers=h)
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
+                raw = r.read(64 * 1024 * 1024)
+            new = json.loads(raw.decode("utf-8"))
+            vuln_cache_write(name, new)
+            return new, "online"
+        except (OSError, ValueError, urllib.error.URLError, ssl.SSLError):
+            pass
+    if data is not None:
+        return data, "stale-cache"
+    return None, "none"
+
+
+def kev_catalog(refresh=False):
+    """{CVE-ID: kev entry} from CISA's Known Exploited Vulnerabilities catalog, plus the source."""
+    data, src = vuln_fetch(KEV_URL, "kev", VULN_MAX_AGE_H["kev"], refresh)
+    out = {}
+    for v in (data or {}).get("vulnerabilities", []) if isinstance(data, dict) else []:
+        cid = str(v.get("cveID", "")).upper()
+        if cid.startswith("CVE-"):
+            out[cid] = v
+    return out, src
+
+
+def nvd_product_cves(vendor, product, refresh=False, part="a"):
+    """Every CVE the NVD lists for a product (all versions), cached per product, plus the source. Version
+    matching happens locally against each CVE's affected ranges, so one fetch serves every version seen.
+    part: 'a' (applications) or 'o' (operating systems / firmware such as Cisco IOS) - 4.0."""
+    part = part if part in ("a", "o", "h") else "a"
+    url = f"{NVD_URL}?virtualMatchString=cpe:2.3:{part}:{vendor}:{product}&resultsPerPage=2000"
+    key = os.environ.get("NVD_API_KEY")
+    data, src = vuln_fetch(url, f"nvd_{vendor}_{product}", VULN_MAX_AGE_H["nvd"], refresh,
+                           headers={"apiKey": key} if key else None)
+    return parse_nvd(data), src
+
+
+def _cvss(metrics):
+    """(score, severity, vector) from an NVD metrics block, preferring CVSS v3.1 > v3.0 > v2."""
+    for k in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        for m in (metrics or {}).get(k) or []:
+            d = m.get("cvssData") or {}
+            score = d.get("baseScore")
+            if score is not None:
+                sev = d.get("baseSeverity") or m.get("baseSeverity") or ""
+                return float(score), str(sev).upper(), d.get("vectorString", "")
+    return None, "", ""
+
+
+def parse_nvd(data):
+    """NVD 2.0 JSON -> [{id, score, severity, vector, summary, ranges:[{vendor, product, exact, start_incl,
+    start_excl, end_incl, end_excl}]}]. Tolerant of missing fields; malformed entries are skipped."""
+    out = []
+    for item in (data or {}).get("vulnerabilities", []) if isinstance(data, dict) else []:
+        cve = (item or {}).get("cve") or {}
+        cid = str(cve.get("id", ""))
+        if not cid.startswith("CVE-"):
+            continue
+        score, sev, vec = _cvss(cve.get("metrics"))
+        summary = next((d.get("value", "") for d in cve.get("descriptions") or [] if d.get("lang") == "en"), "")
+        ranges = []
+        for conf in cve.get("configurations") or []:
+            for node in conf.get("nodes") or []:
+                for m in node.get("cpeMatch") or []:
+                    if not m.get("vulnerable", True):
+                        continue
+                    parts = str(m.get("criteria", "")).split(":")
+                    if len(parts) < 6 or parts[2] != "a":
+                        continue
+                    ranges.append({"vendor": parts[3], "product": parts[4],
+                                   "exact": parts[5] if parts[5] not in ("*", "-") else "",
+                                   "start_incl": m.get("versionStartIncluding"), "start_excl": m.get("versionStartExcluding"),
+                                   "end_incl": m.get("versionEndIncluding"), "end_excl": m.get("versionEndExcluding")})
+        refs = []                                           # 4.1: where the fix is written down
+        for r in cve.get("references") or []:
+            tags = [t for t in (r.get("tags") or []) if t in NVD_REF_TAGS]
+            url = str(r.get("url") or "")
+            if tags and url.startswith("https://"):
+                refs.append({"url": url[:400], "tags": tags, "source": str(r.get("source") or "")[:80]})
+        refs.sort(key=lambda r: min(NVD_REF_TAGS.index(t) for t in r["tags"]))
+        out.append({"id": cid, "score": score, "severity": sev, "vector": vec, "summary": summary[:400],
+                    "ranges": ranges, "refs": refs[:8]})
+    return out
+
+
+# the NVD reference tags worth showing next to a finding, most useful first
+NVD_REF_TAGS = ["Vendor Advisory", "Patch", "Mitigation", "Release Notes", "Third Party Advisory"]
+
+
+def cve_matches(cves, vendor, product, version):
+    """The CVEs whose affected configuration includes this exact product version. Returns [(cve, range)]."""
+    hits = []
+    for c in cves or []:
+        for r in c.get("ranges") or []:
+            if r["vendor"] != vendor or r["product"] != product:
+                continue
+            if r["exact"]:
+                ok = version_cmp(version, r["exact"]) == 0
+            elif any(r.get(k) for k in ("start_incl", "start_excl", "end_incl", "end_excl")):
+                ok = version_in_range(version, r.get("start_incl"), r.get("start_excl"), r.get("end_incl"), r.get("end_excl"))
+            else:
+                ok = False                     # "all versions" with no bound: too vague to claim
+            if ok:
+                hits.append((c, r))
+                break
+    return hits
+
+
+def _cvss_band(score):
+    if score is None:
+        return "medium"
+    return "critical" if score >= 9 else "high" if score >= 7 else "medium" if score >= 4 else "low" if score > 0 else "info"
+
+
+def vuln_findings_for_device(dev, software, kev, cve_source):
+    """Structured Findings for one device. Severity = CVSS band (raised to at least HIGH if CISA lists the
+    CVE as actively exploited). Confidence is independent and honest: a banner-derived version is at most
+    SUSPECTED (62, or 72 when the exploit is known in the wild); an administrator can later VERIFY it."""
+    out = []
+    for sw in software:
+        cves, _src = cve_source(sw["vendor"], sw["product"])
+        for c, r in cve_matches(cves, sw["vendor"], sw["product"], sw["version"]):
+            k = kev.get(c["id"])
+            sev = _cvss_band(c.get("score"))
+            if k and _sev_rank(sev) < _sev_rank("high"):
+                sev = "high"
+            rng = r["exact"] or " ".join(x for x in (
+                f">={r['start_incl']}" if r.get("start_incl") else "", f">{r['start_excl']}" if r.get("start_excl") else "",
+                f"<={r['end_incl']}" if r.get("end_incl") else "", f"<{r['end_excl']}" if r.get("end_excl") else "") if x)
+            ev = [sw["evidence"], f"NVD: {sw['name']} versions {rng} affected"
+                  + (f"; CVSS {c['score']} {c.get('vector', '')}" if c.get("score") is not None else "")]
+            if k:
+                ev.append(f"CISA KEV: actively exploited (added {k.get('dateAdded', '?')})"
+                          + ("; used in ransomware" if str(k.get("knownRansomwareCampaignUse", "")).lower() == "known" else ""))
+            fix = (f"Update {sw['name']} past the affected range ({rng})"
+                   + (f". CISA requires: {str(k.get('requiredAction', '')).rstrip('. ')}" if k else "")
+                   + ". If your vendor back-ported the fix without changing the version, mark it NOT APPLICABLE.")
+            out.append(Finding("vulnerability", f"{c['id']} in {sw['name']} {sw['version']}", dev.get("ip", "?"),
+                               severity=sev, confidence=72 if k else 62,
+                               description=(c.get("summary") or "")[:300], evidence=ev,
+                               source="cve-intel" + ("+kev" if k else ""), remediation=fix[:300]))
+    return out
+
+
+def cve_assess(devices, banners=None, manager=None, refresh=False, log=print):
+    """Phase 2 end to end: inventory the software each device announces, look its CVEs up (cache -> NVD ->
+    stale cache), match versions locally, cross-check CISA KEV, and ingest the findings. Returns a summary
+    dict for the UI: {software, findings, new, kev_hits, sources:{...}, offline:bool}."""
+    banners = banners or {}
+    kev, kev_src = kev_catalog(refresh)
+    sources = {"kev": kev_src}
+    memo = {}
+
+    def cve_source(vendor, product):
+        k = (vendor, product)
+        if k not in memo:
+            memo[k] = nvd_product_cves(vendor, product, refresh)
+            sources[f"{vendor}:{product}"] = memo[k][1]
+        return memo[k]
+
+    n_sw, findings = 0, []
+    for d in devices or []:
+        sw = software_inventory(d, banners.get(d.get("ip"), {}))
+        n_sw += len(sw)
+        findings += vuln_findings_for_device(d, sw, kev, cve_source)
+    n_new = manager.ingest_many(findings) if manager is not None else 0
+    kev_hits = sum(1 for f in findings if "kev" in f.source)
+    offline = all(s in ("cache", "stale-cache", "none") for s in sources.values()) and any(
+        s in ("stale-cache", "none") for s in sources.values())
+    posture_mark("cve")
+    log(f"CVE intelligence: {n_sw} versioned software item(s), {len(findings)} CVE match(es), "
+        f"{kev_hits} actively exploited (CISA KEV).")
+    return {"software": n_sw, "findings": len(findings), "new": n_new, "kev_hits": kev_hits,
+            "sources": sources, "offline": offline, "kev_size": len(kev)}
+
+
+def vuln_intel_status():
+    """What CVE data is on hand, for the UI: KEV size and age, how many product CVE lists are cached."""
+    kev_data, kev_t = vuln_cache_read("kev")
+    n_kev = len((kev_data or {}).get("vulnerabilities", [])) if isinstance(kev_data, dict) else 0
+    try:
+        n_prod = sum(1 for f in os.listdir(VULN_CACHE_DIR) if f.startswith("nvd_"))
+    except OSError:
+        n_prod = 0
+    age = (time.time() - kev_t) / 3600 if kev_t else None
+    return {"kev": n_kev, "kev_age_h": age, "products": n_prod, "online": VULN_ONLINE}
+
+
+def vuln_import_feed(path):
+    """Offline networks: import a CISA KEV JSON or an NVD 2.0 JSON file downloaded elsewhere. Returns
+    (ok, message). The file is validated before it replaces anything in the cache."""
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(64 * 1024 * 1024).decode("utf-8"))
+    except (OSError, ValueError) as e:
+        return False, f"Could not read that file: {e}"
+    if isinstance(data, dict) and isinstance(data.get("vulnerabilities"), list) and data["vulnerabilities"] \
+            and "cveID" in data["vulnerabilities"][0]:
+        vuln_cache_write("kev", data)
+        return True, f"Imported the CISA KEV catalog ({len(data['vulnerabilities'])} actively exploited CVEs)."
+    cves = parse_nvd(data)
+    if cves:
+        prods = {(r["vendor"], r["product"]) for c in cves for r in c["ranges"]}
+        if len(prods) == 1:
+            v, p = prods.pop()
+            vuln_cache_write(f"nvd_{v}_{p}", data)
+            return True, f"Imported {len(cves)} NVD CVE record(s) for {v}:{p}."
+        return False, "That NVD file covers several products - export one product per file (virtualMatchString)."
+    return False, "Not a CISA KEV or NVD 2.0 JSON file."
+
+
+# =====================================================================================================
+# NetScout 2.0 — INCIDENT RESPONSE CENTER (Phase 3)
+# An incident groups related findings into one case you work to closure: identification, severity,
+# affected devices, linked findings, tamper-evident evidence (each item SHA-256-hashed so changes are
+# detectable), an investigation timeline, notes, an owner, status tracking, remediation history and a
+# closure check. Containment is a plan that needs ADMIN rights, explicit approval and a written recovery
+# step before it can be approved, and the recovery has to be recorded before the incident can close.
+# NetScout records containment but does not carry it out on its own. The administrator does it with the
+# existing credentialed, role- and scope-gated tools.
+# =====================================================================================================
+
+INCIDENTS_FILE = os.path.join(os.path.expanduser("~"), ".netscout_incidents.json")
+EVIDENCE_DIR = os.path.join(os.path.expanduser("~"), ".netscout_evidence")
+INCIDENT_STATUSES = ("new", "investigating", "contained", "remediating", "resolved", "closed")
+CONTAINMENT_STATES = ("pending", "approved", "rejected", "applied", "recovered")
+
+
+def _now_iso():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def findings_from_guardian(events):
+    """Guardian change events -> Findings, so what Guardian sees can be investigated and turned into
+    incidents. Only 'alert' and 'warn' events become findings. The change itself was observed (confidence
+    92), but a change is not proof of an attack: titles describe the change, never call it malicious."""
+    sev = {"alert": "high", "warn": "medium"}
+    out = []
+    for e in events or []:
+        s = sev.get(e.get("severity"))
+        if not s:
+            continue
+        out.append(Finding("change", str(e.get("text", ""))[:160], e.get("ip") or e.get("mac") or "?",
+                           severity=s, confidence=92, description="Seen by Guardian: the network changed.",
+                           evidence=[f"{e.get('when') or e.get('ts') or _now_iso()}: {e.get('kind', '')}"
+                                     + (f" mac {e['mac']}" if e.get("mac") else "")],
+                           source="guardian",
+                           remediation="Check whether this change was expected; if not, open an incident."))
+    return out
+
+
+class IncidentResponseManager:
+    """Incidents, persisted to disk. Every change goes on the incident's own timeline and into the sealed
+    audit log. Methods return (ok, message) or the record, and never raise on bad input."""
+
+    def __init__(self, path=None, evidence_dir=None):
+        self.path = path or INCIDENTS_FILE
+        self.evidence_dir = evidence_dir or EVIDENCE_DIR
+        self._inc = {}
+        self.load()
+
+    # ---------------------------------------------------------------- storage
+    def load(self):
+        data = _load_json(self.path, {}) or {}
+        self._inc = {k: v for k, v in data.items() if isinstance(v, dict)}
+
+    def save(self):
+        try:
+            durable_write_json(self.path, self._inc, private=True)
+            return True
+        except OSError:
+            return False
+
+    def get(self, iid):
+        return self._inc.get(str(iid or "").upper())
+
+    def all(self, status=None, include_closed=True):
+        out = [i for i in self._inc.values() if (status is None or i.get("status") == status)
+               and (include_closed or i.get("status") != "closed")]
+        return sorted(out, key=lambda i: (i.get("status") == "closed", -_sev_rank(i.get("severity")),
+                                          i.get("created", "")), reverse=False)
+
+    def _next_id(self):
+        day = datetime.date.today().strftime("%Y%m%d")
+        n = 1 + sum(1 for k in self._inc if k.startswith(f"INC-{day}-"))
+        while f"INC-{day}-{n:03d}" in self._inc:
+            n += 1
+        return f"INC-{day}-{n:03d}"
+
+    def _log(self, inc, kind, text, audit_action=None, ok=True):
+        inc.setdefault("timeline", []).append({"ts": _now_iso(), "actor": _audit_actor(), "kind": kind,
+                                               "text": str(text)[:500]})
+        inc["updated"] = _now_iso()
+        self.save()
+        audit_log(audit_action or f"incident {kind}", target=inc["id"], method="incident",
+                  command=str(text)[:200], ok=ok)
+
+    # ---------------------------------------------------------------- identification
+    def create(self, title, severity="medium", assets=(), finding_ids=(), owner="", source="manual"):
+        title = str(title or "").strip()[:160] or "Untitled incident"
+        sev = str(severity).lower() if str(severity).lower() in SEVERITY_LEVELS else "medium"
+        iid = self._next_id()
+        inc = {"id": iid, "title": title, "severity": sev, "status": "new", "owner": str(owner)[:60],
+               "created": _now_iso(), "updated": _now_iso(), "source": source,
+               "assets": sorted({str(a) for a in assets if a}), "findings": list(dict.fromkeys(finding_ids)),
+               "evidence": [], "timeline": [], "remediation": [], "containment": [], "closure": None}
+        self._inc[iid] = inc
+        self._log(inc, "opened", f"{sev.upper()} - {title}" + (f" (owner {owner})" if owner else ""),
+                  "incident opened")
+        return inc
+
+    def incident_for_finding(self, fid):
+        """The open (not closed) incident a finding is already part of, or None."""
+        for i in self._inc.values():
+            if i.get("status") != "closed" and fid in (i.get("findings") or []):
+                return i
+        return None
+
+    def open_from_findings(self, sec_mgr, finding_ids, title=None, owner=""):
+        """Open an incident for one or more findings. Severity = the worst finding, assets = theirs. If every
+        finding is already in one open incident, that incident is returned instead of a duplicate."""
+        recs = [sec_mgr.get(f) for f in finding_ids]
+        recs = [r for r in recs if r]
+        if not recs:
+            return None, "None of those findings exist."
+        already = {id(self.incident_for_finding(r["id"])) for r in recs}
+        first = self.incident_for_finding(recs[0]["id"])
+        if first is not None and len(already) == 1:
+            return first, f"Those findings are already in {first['id']}."
+        worst = max(recs, key=lambda r: _sev_rank(r.get("severity")))
+        title = title or (worst["title"] if len(recs) == 1 else f"{worst['title']} (+{len(recs) - 1} related)")
+        inc = self.create(title, worst.get("severity", "medium"), [r.get("asset") for r in recs],
+                          [r["id"] for r in recs], owner=owner, source="findings")
+        for r in recs:
+            if r.get("status") == "open":
+                sec_mgr.set_status(r["id"], "acknowledged", note=f"tracked in {inc['id']}")
+        return inc, f"Opened {inc['id']}."
+
+    def link_findings(self, iid, sec_mgr, finding_ids):
+        """Add more findings to an incident. Severity is raised if a new finding is worse. It is never lowered
+        automatically."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        added = []
+        for fid in finding_ids:
+            r = sec_mgr.get(fid)
+            if r and fid not in inc["findings"]:
+                inc["findings"].append(fid)
+                if r.get("asset"):
+                    inc["assets"] = sorted(set(inc["assets"]) | {r["asset"]})
+                if _sev_rank(r.get("severity")) > _sev_rank(inc["severity"]):
+                    inc["severity"] = r["severity"]
+                added.append(r.get("title", fid))
+        if not added:
+            return False, "Nothing new to link."
+        self._log(inc, "linked", f"linked {len(added)} finding(s): " + "; ".join(added)[:300])
+        return True, f"Linked {len(added)} finding(s) to {inc['id']}."
+
+    def suggest(self, sec_mgr, min_severity="high", min_confidence=60):
+        """Open high/critical findings that are reasonably sure and not in any incident yet, grouped by asset.
+        These are suggestions only. NetScout never opens incidents on its own."""
+        groups = {}
+        for f in sec_mgr.query(status="open"):
+            if _sev_rank(f.get("severity")) < _sev_rank(min_severity) or int(f.get("confidence", 0)) < min_confidence:
+                continue
+            if self.incident_for_finding(f["id"]):
+                continue
+            groups.setdefault(f.get("asset", "?"), []).append(f)
+        out = []
+        for asset, fs in groups.items():
+            worst = max(fs, key=lambda r: _sev_rank(r.get("severity")))
+            out.append({"asset": asset, "severity": worst.get("severity"), "findings": [x["id"] for x in fs],
+                        "title": worst.get("title", "") + (f" (+{len(fs) - 1})" if len(fs) > 1 else "")})
+        return sorted(out, key=lambda s: -_sev_rank(s["severity"]))
+
+    # ---------------------------------------------------------------- investigation
+    def note(self, iid, text):
+        inc = self.get(iid)
+        if not inc or not str(text or "").strip():
+            return False, "No such incident." if not inc else "Empty note."
+        self._log(inc, "note", str(text).strip())
+        return True, "Note added."
+
+    def assign(self, iid, owner):
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        old, inc["owner"] = inc.get("owner", ""), str(owner or "").strip()[:60]
+        self._log(inc, "owner", f"owner {old or '(none)'} -> {inc['owner'] or '(none)'}")
+        return True, f"Owner: {inc['owner'] or '(none)'}"
+
+    def set_severity(self, iid, severity, reason=""):
+        inc = self.get(iid)
+        sev = str(severity).lower()
+        if not inc or sev not in SEVERITY_LEVELS:
+            return False, "No such incident." if not inc else f"Unknown severity {severity!r}."
+        old, inc["severity"] = inc["severity"], sev
+        self._log(inc, "severity", f"severity {old} -> {sev}" + (f": {reason}" if reason else ""))
+        return True, f"Severity {sev.upper()}."
+
+    def set_status(self, iid, status, note=""):
+        """Move through new -> investigating -> contained -> remediating -> resolved. Closing goes through
+        close() (it has to pass the closure check), and a closed incident can only be reopened."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        if status not in INCIDENT_STATUSES:
+            return False, f"Unknown status {status!r}."
+        if status == "closed":
+            return False, "Use CLOSE - closing runs the closure check first."
+        if inc["status"] == "closed":
+            return False, "This incident is closed - reopen it first."
+        old, inc["status"] = inc["status"], status
+        self._log(inc, "status", f"status {old} -> {status}" + (f": {note}" if note else ""))
+        return True, f"{inc['id']}: {status}"
+
+    def remediation(self, iid, action, result="", done=False):
+        """Record what was done to fix it (remediation history). This records the step. It changes nothing on
+        the network."""
+        inc = self.get(iid)
+        if not inc or not str(action or "").strip():
+            return False, "No such incident." if not inc else "Describe the action."
+        inc.setdefault("remediation", []).append({"ts": _now_iso(), "actor": _audit_actor(),
+                                                  "action": str(action)[:300], "result": str(result)[:300],
+                                                  "done": bool(done)})
+        self._log(inc, "remediation", f"{'DONE' if done else 'step'}: {action}" + (f" -> {result}" if result else ""))
+        return True, "Remediation recorded."
+
+    # ---------------------------------------------------------------- 4.1: assigned actions
+    # A task inside the case: what has to be done, by whom, by when. A DISRUPTIVE one (it would take something
+    # offline, block, reconfigure) needs an ADMIN approval - explicitly confirmed - before it can be marked done,
+    # and every done action is VERIFIED (by a second person when there is one) before the incident can close.
+    # Recording an action changes nothing on the network: people carry it out with the (gated) tools.
+    ACTION_STATES = ("open", "done", "verified", "cancelled")
+
+    def _action(self, inc, aid):
+        return next((a for a in inc.get("actions") or [] if a["id"] == aid), None)
+
+    def add_action(self, iid, text, assignee="", due="", disruptive=False):
+        inc = self.get(iid)
+        if not inc or not str(text or "").strip():
+            return False, "No such incident." if not inc else "Say what has to be done."
+        if inc["status"] == "closed":
+            return False, "This incident is closed - reopen it first."
+        due = str(due or "").strip()
+        if due:
+            try:
+                due = datetime.date.fromisoformat(due).isoformat()
+            except ValueError:
+                return False, f"'{due}' is not a date (YYYY-MM-DD)."
+        aid = f"A{len(inc.get('actions') or []) + 1:02d}"
+        inc.setdefault("actions", []).append({
+            "id": aid, "text": str(text).strip()[:300], "assignee": str(assignee or "").strip()[:60], "due": due,
+            "disruptive": bool(disruptive), "approval": "pending" if disruptive else "not needed", "approved_by": "",
+            "state": "open", "created": _now_iso(), "created_by": _audit_actor(), "done_by": "", "result": "",
+            "verified_by": "", "history": []})
+        self._log(inc, "action", f"{aid} assigned to {assignee or '(nobody yet)'}" + (f", due {due}" if due else "")
+                  + (" - DISRUPTIVE, needs approval" if disruptive else "") + f": {text}", "incident action assigned")
+        return True, f"{aid} added" + (" - it needs an ADMIN approval before it can be done." if disruptive else ".")
+
+    def approve_action(self, iid, aid, approve, authz, confirm=False, reason=""):
+        inc = self.get(iid)
+        a = self._action(inc, aid) if inc else None
+        if not a:
+            return False, "No such action."
+        if a["approval"] != "pending":
+            return False, f"{aid}: approval is {a['approval']}."
+        ok, why = authz.require("containment")
+        if not ok:
+            return False, why
+        if approve and not confirm:
+            return False, "Approval must be explicitly confirmed."
+        a["approval"] = "approved" if approve else "rejected"
+        a["approved_by"] = _audit_actor()
+        if not approve:
+            a["state"] = "cancelled"
+        a["history"].append({"ts": _now_iso(), "event": a["approval"], "by": _audit_actor(), "note": str(reason)[:200]})
+        self._log(inc, "action", f"{aid} {a['approval']}" + (f": {reason}" if reason else ""), "incident action " + a["approval"])
+        return True, f"{aid} {a['approval']}."
+
+    def complete_action(self, iid, aid, result=""):
+        inc = self.get(iid)
+        a = self._action(inc, aid) if inc else None
+        if not a:
+            return False, "No such action."
+        if a["state"] != "open":
+            return False, f"{aid} is {a['state']}."
+        if a["disruptive"] and a["approval"] != "approved":
+            return False, f"{aid} is disruptive - it needs an ADMIN approval before it is done."
+        if not str(result or "").strip():
+            return False, "Say what was done and what happened."
+        a.update(state="done", done_by=_audit_actor(), result=str(result).strip()[:300], done=_now_iso())
+        a["history"].append({"ts": _now_iso(), "event": "done", "by": _audit_actor(), "note": a["result"]})
+        self._log(inc, "action", f"{aid} done: {a['result']}", "incident action done")
+        return True, f"{aid} done - waiting for verification."
+
+    def verify_action(self, iid, aid, works, note=""):
+        """Check a done action. Works = verified. Doesn't work = back to open, with the reason."""
+        inc = self.get(iid)
+        a = self._action(inc, aid) if inc else None
+        if not a:
+            return False, "No such action."
+        if a["state"] != "done":
+            return False, f"{aid} is {a['state']} - only a done action can be verified."
+        if not str(note or "").strip():
+            return False, "Say how it was checked."
+        by = _audit_actor()
+        if works:
+            a.update(state="verified", verified_by=by)
+            same = " (by the same person who did it)" if by == a.get("done_by") else ""
+            a["history"].append({"ts": _now_iso(), "event": "verified" + same, "by": by, "note": str(note)[:200]})
+            self._log(inc, "action", f"{aid} verified{same}: {note}", "incident action verified")
+            return True, f"{aid} verified."
+        a.update(state="open", result="")
+        a["history"].append({"ts": _now_iso(), "event": "verification failed", "by": by, "note": str(note)[:200]})
+        self._log(inc, "action", f"{aid} did NOT pass verification - reopened: {note}", "incident action reopened")
+        return True, f"{aid} reopened - it did not pass verification."
+
+    def cancel_action(self, iid, aid, reason):
+        inc = self.get(iid)
+        a = self._action(inc, aid) if inc else None
+        if not a:
+            return False, "No such action."
+        if a["state"] in ("verified", "cancelled"):
+            return False, f"{aid} is already {a['state']}."
+        if not str(reason or "").strip():
+            return False, "Say why it is no longer needed."
+        a["state"] = "cancelled"
+        a["history"].append({"ts": _now_iso(), "event": "cancelled", "by": _audit_actor(), "note": str(reason)[:200]})
+        self._log(inc, "action", f"{aid} cancelled: {reason}", "incident action cancelled")
+        return True, f"{aid} cancelled."
+
+    def overdue_actions(self, today=None):
+        """Open actions past their due date, across all incidents that are not closed."""
+        today = (today or datetime.date.today()).isoformat()
+        return [dict(a, incident=i["id"], title=i["title"]) for i in self._inc.values() if i.get("status") != "closed"
+                for a in i.get("actions") or [] if a["state"] == "open" and a.get("due") and a["due"] < today]
+
+    # ---------------------------------------------------------------- evidence (tamper-evident)
+    def add_evidence(self, iid, kind, data, summary=""):
+        """Store one evidence item as its own file and keep its SHA-256 hash in the incident, so any later
+        change to the file can be detected (see verify_evidence)."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        n = len(inc.get("evidence") or []) + 1
+        eid = f"E{n:03d}"
+        payload = json.dumps({"incident": inc["id"], "id": eid, "kind": kind, "collected": _now_iso(),
+                              "collector": _audit_actor(), "data": data}, indent=1, sort_keys=True,
+                             default=str).encode("utf-8")
+        folder = os.path.join(self.evidence_dir, inc["id"])
+        path = os.path.join(folder, f"{eid}.json")
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if OS != "Windows":
+                os.chmod(path, 0o600)
+        except OSError as e:
+            return False, f"Could not store evidence: {e}"
+        digest = hashlib.sha256(payload).hexdigest()
+        inc.setdefault("evidence", []).append({"id": eid, "ts": _now_iso(), "kind": kind, "summary": str(summary)[:200],
+                                               "file": path, "sha256": digest, "bytes": len(payload)})
+        self._log(inc, "evidence", f"{eid} {kind}: {summary} (sha256 {digest[:16]}...)")
+        return True, f"Evidence {eid} stored (sha256 {digest[:16]}...)."
+
+    def collect_evidence(self, iid, sec_mgr, devices=None):
+        """Snapshot what NetScout knows about the incident right now: its linked findings, the scanned records
+        of the affected devices, and the audit-log entries that mention them. Read-only."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        assets = set(inc.get("assets") or [])
+        findings = [sec_mgr.get(f) for f in inc.get("findings") or []]
+        devs = [d for d in devices or [] if d.get("ip") in assets or d.get("mac") in assets]
+        trail = [e for e in audit_entries(2000) if e.get("target") in assets or e.get("target") == inc["id"]][-200:]
+        data = {"findings": [f for f in findings if f], "devices": devs, "audit": trail}
+        return self.add_evidence(iid, "snapshot", data, f"{len(data['findings'])} finding(s), {len(devs)} device "
+                                                         f"record(s), {len(trail)} audit entr(y/ies)")
+
+    def verify_evidence(self, iid):
+        """Re-hash every evidence file. Returns (ok, problems) where problems name items that are missing or
+        no longer match the hash taken when they were collected."""
+        inc = self.get(iid)
+        if not inc:
+            return False, ["no such incident"]
+        problems = []
+        for ev in inc.get("evidence") or []:
+            try:
+                with open(ev["file"], "rb") as f:
+                    h = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                problems.append(f"{ev['id']}: file missing")
+                continue
+            if h != ev.get("sha256"):
+                problems.append(f"{ev['id']}: CHANGED since it was collected")
+        return not problems, problems
+
+    # ---------------------------------------------------------------- containment (gated)
+    def request_containment(self, iid, action, target, recovery, authz):
+        """Propose a containment step. It needs ADMIN rights and a written recovery step (how to undo it).
+        It stays 'pending' until it is explicitly approved."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        ok, why = authz.require("containment")
+        if not ok:
+            return False, why
+        if not str(recovery or "").strip():
+            return False, "A recovery step is required - write down how this will be undone before it can be approved."
+        if not str(action or "").strip() or not str(target or "").strip():
+            return False, "Say what the containment is and which device it applies to."
+        cid = f"C{len(inc.get('containment') or []) + 1:02d}"
+        inc.setdefault("containment", []).append({"id": cid, "action": str(action)[:200], "target": str(target)[:80],
+                                                  "recovery": str(recovery)[:300], "state": "pending",
+                                                  "requested": _now_iso(), "requested_by": _audit_actor(),
+                                                  "approved_by": "", "history": []})
+        self._log(inc, "containment", f"{cid} requested: {action} on {target}; recovery: {recovery}",
+                  "containment requested")
+        return True, f"{cid} requested - waiting for approval."
+
+    def _cont(self, inc, cid):
+        return next((c for c in inc.get("containment") or [] if c["id"] == cid), None)
+
+    def decide_containment(self, iid, cid, approve, authz, confirm=False, reason=""):
+        """Explicit administrator decision. Approval needs ADMIN and confirm=True (the GUI asks a yes/no that
+        shows the action, target and recovery)."""
+        inc = self.get(iid)
+        c = self._cont(inc, cid) if inc else None
+        if not c:
+            return False, "No such containment request."
+        if c["state"] != "pending":
+            return False, f"{cid} is already {c['state']}."
+        ok, why = authz.require("containment")
+        if not ok:
+            return False, why
+        if approve and not confirm:
+            return False, "Approval must be explicitly confirmed."
+        c["state"] = "approved" if approve else "rejected"
+        c["approved_by"] = _audit_actor() if approve else ""
+        c["history"].append({"ts": _now_iso(), "state": c["state"], "note": str(reason)[:200]})
+        self._log(inc, "containment", f"{cid} {c['state']}" + (f": {reason}" if reason else ""),
+                  "containment " + c["state"])
+        return True, f"{cid} {c['state']}."
+
+    def containment_progress(self, iid, cid, state, note=""):
+        """Record that an approved containment was carried out ('applied') and later undone ('recovered').
+        Only approved -> applied -> recovered is allowed, and both steps can be recorded without applying."""
+        inc = self.get(iid)
+        c = self._cont(inc, cid) if inc else None
+        if not c:
+            return False, "No such containment request."
+        order = {"applied": ("approved",), "recovered": ("approved", "applied")}
+        if state not in order or c["state"] not in order[state]:
+            return False, f"{cid} is {c['state']} - can't mark it {state}."
+        c["state"] = state
+        c["history"].append({"ts": _now_iso(), "state": state, "note": str(note)[:200]})
+        self._log(inc, "containment", f"{cid} {state}" + (f": {note}" if note else ""), "containment " + state)
+        if state == "applied" and inc["status"] in ("new", "investigating"):
+            inc["status"] = "contained"
+            self._log(inc, "status", "status -> contained (containment applied)")
+        return True, f"{cid} {state}."
+
+    # ---------------------------------------------------------------- closure
+    def verify_closure(self, iid, sec_mgr):
+        """Closure verification. Returns (ok, checks) where checks = [(passed, text)]. To pass, every linked
+        finding must be resolved or dismissed with a verdict, every applied containment must have its recovery
+        recorded, no approved containment may be left pending, the evidence must still match its hashes, and
+        at least one remediation step or note must explain the outcome."""
+        inc = self.get(iid)
+        if not inc:
+            return False, [(False, "no such incident")]
+        checks = []
+        for fid in inc.get("findings") or []:
+            f = sec_mgr.get(fid)
+            if not f:
+                checks.append((True, f"finding {fid}: no longer on record"))
+            elif f.get("status") in ("resolved", "suppressed"):
+                checks.append((True, f"{f.get('title', fid)[:60]}: {f.get('verdict') or f['status']}"))
+            else:
+                checks.append((False, f"{f.get('title', fid)[:60]}: still {f.get('status')} - resolve or verify it"))
+        for c in inc.get("containment") or []:
+            if c["state"] == "applied":
+                checks.append((False, f"containment {c['id']} on {c['target']} is still applied - record its "
+                                      f"recovery ({c['recovery'][:60]})"))
+            elif c["state"] == "approved":
+                checks.append((False, f"containment {c['id']} is approved but neither applied nor recovered"))
+            elif c["state"] == "pending":
+                checks.append((False, f"containment {c['id']} is still waiting for a decision"))
+        for a in inc.get("actions") or []:              # 4.1: every assigned action finished and checked
+            if a["state"] == "open":
+                checks.append((False, f"action {a['id']} ({a['text'][:50]}) is still open"
+                                      + (f" - {a['assignee']}" if a.get("assignee") else "")))
+            elif a["state"] == "done":
+                checks.append((False, f"action {a['id']} is done but not verified yet"))
+            else:
+                checks.append((True, f"action {a['id']}: {a['state']}"))
+        ok_ev, probs = self.verify_evidence(iid)
+        checks.append((ok_ev, "evidence intact" if ok_ev else "evidence problem: " + "; ".join(probs)))
+        explained = bool(inc.get("remediation")) or any(t.get("kind") == "note" for t in inc.get("timeline") or [])
+        checks.append((explained, "outcome documented" if explained else "no remediation step or note recorded"))
+        return all(p for p, _ in checks), checks
+
+    def close(self, iid, sec_mgr, authz, override_reason=""):
+        """Close after the closure check passes. An ADMIN can close despite failed checks only with a written
+        reason, and the override is kept on the record."""
+        inc = self.get(iid)
+        if not inc:
+            return False, "No such incident."
+        if inc["status"] == "closed":
+            return False, "Already closed."
+        ok, why = authz.require("acknowledge")
+        if not ok:
+            return False, why
+        passed, checks = self.verify_closure(iid, sec_mgr)
+        override = str(override_reason or "").strip()
+        if not passed:
+            if not override:
+                return False, "Closure check failed:\n" + "\n".join(f"  - {t}" for p, t in checks if not p)
+            ok, why = authz.require("containment")      # an override is an admin decision
+            if not ok:
+                return False, "Only an ADMIN can close over failed checks. " + why
+        inc["status"] = "closed"
+        inc["closure"] = {"ts": _now_iso(), "by": _audit_actor(), "verified": passed,
+                          "checks": [{"passed": p, "text": t} for p, t in checks], "override_reason": override}
+        self._log(inc, "closed", "closed - closure check passed" if passed else f"closed with OVERRIDE: {override}",
+                  "incident closed")
+        return True, f"{inc['id']} closed" + ("" if passed else " (override recorded)") + "."
+
+    def reopen(self, iid, reason):
+        inc = self.get(iid)
+        if not inc or inc["status"] != "closed":
+            return False, "Only a closed incident can be reopened."
+        if not str(reason or "").strip():
+            return False, "Give a reason for reopening."
+        inc["status"] = "investigating"
+        self._log(inc, "reopened", reason)
+        return True, f"{inc['id']} reopened."
+
+    # ---------------------------------------------------------------- reporting
+    def summary(self):
+        by = {s: 0 for s in INCIDENT_STATUSES}
+        for i in self._inc.values():
+            by[i.get("status", "new")] = by.get(i.get("status", "new"), 0) + 1
+        return {"by_status": by, "open": sum(v for k, v in by.items() if k != "closed"), "total": len(self._inc)}
+
+    def report(self, iid, sec_mgr=None):
+        """The whole case as plain text lines (for the screen and for export)."""
+        inc = self.get(iid)
+        if not inc:
+            return ["No such incident."]
+        L = [f"{inc['id']}  [{inc['severity'].upper()}]  {inc['status'].upper()}",
+             f"Title:    {inc['title']}",
+             f"Owner:    {inc.get('owner') or '(unassigned)'}",
+             f"Opened:   {inc['created'][:16].replace('T', ' ')}    Updated: {inc['updated'][:16].replace('T', ' ')}",
+             f"Affected: {', '.join(inc.get('assets') or []) or '(none recorded)'}", "", "LINKED FINDINGS"]
+        for fid in inc.get("findings") or []:
+            f = sec_mgr.get(fid) if sec_mgr else None
+            L.append(f"  - [{f.get('severity', '?').upper()} · {confidence_tier(f.get('confidence', 50))} · "
+                     f"{f.get('status')}] {f.get('asset', '')}  {f.get('title', '')}" if f else f"  - {fid}")
+        if not inc.get("findings"):
+            L.append("  (none)")
+        L += ["", "EVIDENCE"]
+        L += [f"  {e['id']}  {e['ts'][:16].replace('T', ' ')}  {e['kind']}: {e['summary']}  sha256 {e['sha256'][:16]}..."
+              for e in inc.get("evidence") or []] or ["  (none collected)"]
+        L += ["", "CONTAINMENT"]
+        L += [f"  {c['id']}  {c['state'].upper():<9} {c['action']} on {c['target']}   recovery: {c['recovery']}"
+              for c in inc.get("containment") or []] or ["  (none)"]
+        L += ["", "ACTIONS"]
+        L += [f"  {a['id']}  {a['state'].upper():<9} {a['text']}   assignee: {a.get('assignee') or '(nobody)'}"
+              + (f"   due {a['due']}" if a.get("due") else "")
+              + (f"   approval: {a['approval']}" if a.get("disruptive") else "")
+              + (f"   result: {a['result']}" if a.get("result") else "")
+              + (f"   verified by {a['verified_by']}" if a.get("verified_by") else "")
+              for a in inc.get("actions") or []] or ["  (none)"]
+        L += ["", "REMEDIATION"]
+        L += [f"  {r['ts'][:16].replace('T', ' ')}  {'DONE ' if r['done'] else 'step '} {r['action']}"
+              + (f" -> {r['result']}" if r['result'] else "") for r in inc.get("remediation") or []] or ["  (none)"]
+        L += ["", "TIMELINE"]
+        L += [f"  {t['ts'][:16].replace('T', ' ')}  {t['kind']:<12} {t['text']}" for t in inc.get("timeline") or []]
+        if inc.get("closure"):
+            c = inc["closure"]
+            L += ["", "CLOSURE", f"  {c['ts'][:16].replace('T', ' ')} by {c['by']} - "
+                  + ("verified" if c["verified"] else f"OVERRIDE: {c['override_reason']}")]
+            L += [f"  {'pass' if k['passed'] else 'FAIL'}  {k['text']}" for k in c["checks"]]
+        return L
+
+
+# =====================================================================================================
+# NetScout 2.0 — ADVANCED GUARDIAN (Phase 4)
+# The original Guardian compares each pass with the pass before it (and an approved baseline). This adds:
+# a long-term per-device profile (compact counters kept for months, not just the last 30 scans), unexpected
+# devices, new or vanished services, network configuration drift (router identity, DNS, DHCP), network-level
+# anomalies, correlation of related changes, alert escalation for things that keep happening, and health
+# checks on the monitoring itself.
+# Wording rule (spec §7): unusual is not malicious. Events say what changed and what it could mean, give a
+# confidence, and never call anything an attack.
+# =====================================================================================================
+
+GUARDIAN_STATE_FILE = os.path.join(os.path.expanduser("~"), ".netscout_guardian_state.json")
+GUARDIAN_LEARN_PASSES = 3          # history-based judgements wait until the profile has this many passes
+GUARDIAN_ESCALATE_AFTER = 3        # the same issue in this many passes in a row raises its severity one step
+GUARDIAN_RENOTIFY_H = 24           # an unresolved alert is re-sent at most once per this many hours
+GUARDIAN_FORGET_DAYS = 90          # devices unseen this long drop out of the profile
+_SEV_UP = {"info": "warn", "warn": "alert", "alert": "alert"}
+
+
+def _mac_is_random(mac):
+    """A 'locally administered' MAC (2nd hex digit 2/6/A/E) - phones and laptops use these for privacy,
+    so one device can show up under a new address. Such sightings are reported more cautiously."""
+    m = norm_mac(mac or "")
+    return len(m) >= 2 and m[1] in "26ae"
+
+
+def _gkey(d):
+    m = norm_mac(d.get("mac") or "")
+    return ("mac:" + m) if m else ("ip:" + str(d.get("ip", "")))
+
+
+def _gev(kind, severity, dev, text, confidence=80, why=""):
+    return {"ts": "", "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "kind": kind,
+            "severity": severity, "ip": dev.get("ip", ""), "mac": dev.get("mac", ""), "label": _dev_name(dev),
+            "text": text, "confidence": confidence, "why": why}
+
+
+class GuardianState:
+    """Everything the Advanced Guardian remembers between passes and restarts, in one owner-only JSON file:
+    the long-term device profile, the network configuration last seen, the escalation ledger and the
+    monitoring-health record."""
+
+    def __init__(self, path=None):
+        self.path = path or GUARDIAN_STATE_FILE
+        d = _load_json(self.path, {}) or {}
+        self.profile = d.get("profile") or {"passes": 0, "first": "", "devices": {}, "ip_owner": {}, "counts": []}
+        self.netcfg = d.get("netcfg") or {}
+        self.ledger = d.get("ledger") or {}
+        self.health = d.get("health") or {"passes": [], "dispatch": {}}
+
+    def save(self):
+        try:
+            durable_write_json(self.path, {"profile": self.profile, "netcfg": self.netcfg, "ledger": self.ledger,
+                                           "health": self.health}, private=True)
+            return True
+        except OSError:
+            return False
+
+    # ---------------------------------------------------------------- long-term profile
+    def learn(self, devs, now=None):
+        """Fold one pass into the profile: per device how often it is seen, on which addresses, with which
+        ports, at which hours; per address which device usually holds it; and the device count per pass."""
+        now = now or datetime.datetime.now()
+        p = self.profile
+        p["passes"] = int(p.get("passes", 0)) + 1
+        p["first"] = p.get("first") or now.isoformat(timespec="seconds")
+        devices, owner = p.setdefault("devices", {}), p.setdefault("ip_owner", {})
+        for d in devs:
+            k = _gkey(d)
+            r = devices.setdefault(k, {"first": now.isoformat(timespec="seconds"), "seen": 0, "ips": {}, "ports": {},
+                                       "hours": {}, "vendor": "", "label": "", "random": _mac_is_random(d.get("mac"))})
+            r["seen"] += 1
+            r["last"] = now.isoformat(timespec="seconds")
+            ip = str(d.get("ip", ""))
+            r["ips"][ip] = r["ips"].get(ip, 0) + 1
+            for port in d.get("ports") or []:
+                r["ports"][str(port)] = r["ports"].get(str(port), 0) + 1
+            h = str(now.hour)
+            r["hours"][h] = r["hours"].get(h, 0) + 1
+            r["vendor"] = d.get("vendor") or r.get("vendor", "")
+            r["label"] = _dev_name(d)
+            if ip:
+                o = owner.setdefault(ip, {})
+                o[k] = o.get(k, 0) + 1
+                if len(o) > 8:                                  # keep the 8 most frequent holders
+                    for drop in sorted(o, key=o.get)[:-8]:
+                        o.pop(drop, None)
+            if len(r["ips"]) > 16:
+                for drop in sorted(r["ips"], key=r["ips"].get)[:-16]:
+                    r["ips"].pop(drop, None)
+        p["counts"] = (p.get("counts") or [])[-499:] + [len(devs)]
+        cutoff = (now - datetime.timedelta(days=GUARDIAN_FORGET_DAYS)).isoformat(timespec="seconds")
+        for k in [k for k, r in devices.items() if r.get("last", "") < cutoff]:
+            devices.pop(k, None)
+
+    def seed_from_history(self, limit=30):
+        """First run after the upgrade: learn from the scan history already on disk, oldest first."""
+        if self.profile.get("passes"):
+            return 0
+        n = 0
+        for s in reversed(list_snapshots()[:limit]):
+            stamp = s["stamp"]
+            try:
+                when = datetime.datetime.strptime("".join(stamp.split("_")[:2]), "%Y%m%d%H%M%S")
+            except ValueError:
+                when = None
+            self.learn(load_snapshot(stamp), when)
+            n += 1
+        return n
+
+    @property
+    def learning(self):
+        return int(self.profile.get("passes", 0)) < GUARDIAN_LEARN_PASSES
+
+    # ---------------------------------------------------------------- escalation
+    def escalate(self, events, interval_s=300, now=None):
+        """The escalation ledger. Each issue (kind + device) is tracked across passes. Seen in
+        GUARDIAN_ESCALATE_AFTER passes in a row, it moves up a step (info -> warn -> alert). Returns
+        (events_with_final_severity, to_notify). Only new, escalated or long-unresolved alerts are notified,
+        so the same open issue doesn't keep ringing every pass."""
+        now = now or datetime.datetime.now()
+        led = self.ledger
+        out, notify = [], []
+        seen_now = set()
+        for e in events:
+            sig = f"{e.get('kind')}|{e.get('mac') or e.get('ip')}|{re.sub(r'[0-9.:]+', '#', e.get('text', ''))[:60]}"
+            if sig in seen_now:
+                continue
+            seen_now.add(sig)
+            r = led.get(sig)
+            e = dict(e)
+            if r is None:
+                r = led[sig] = {"first": now.isoformat(timespec="seconds"), "streak": 0, "level": e["severity"],
+                                "notified": "", "total": 0}
+                fresh = True
+            else:
+                fresh = False
+                try:
+                    gap = (now - datetime.datetime.fromisoformat(r["last"])).total_seconds()
+                except (KeyError, ValueError):
+                    gap = 1e9
+                if gap > 2.5 * max(interval_s, 1):
+                    r["streak"] = 0                      # not seen in a row - the streak restarts
+            r["streak"] += 1
+            r["total"] += 1
+            r["last"] = now.isoformat(timespec="seconds")
+            if _SEVERITY_RANK.get(e["severity"], 0) > _SEVERITY_RANK.get(r["level"], 0):
+                r["level"] = e["severity"]
+            escalated = False
+            if r["streak"] >= GUARDIAN_ESCALATE_AFTER and r["streak"] % GUARDIAN_ESCALATE_AFTER == 0 \
+                    and r["level"] != "alert":
+                r["level"] = _SEV_UP[r["level"]]
+                escalated = True
+            e["severity"] = r["level"]
+            e["repeat"] = r["streak"]
+            e["escalated"] = escalated
+            if escalated:
+                e["text"] += f"  [escalated: seen {r['streak']} passes in a row]"
+            stale = False
+            if r["level"] == "alert" and r.get("notified"):
+                try:
+                    stale = (now - datetime.datetime.fromisoformat(r["notified"])).total_seconds() > GUARDIAN_RENOTIFY_H * 3600
+                except ValueError:
+                    stale = True
+            if fresh or escalated or stale:
+                r["notified"] = now.isoformat(timespec="seconds")
+                notify.append(e)
+            out.append(e)
+        week = (now - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+        for sig in [s for s, r in led.items() if r.get("last", "") < week]:
+            led.pop(sig, None)
+        return out, notify
+
+    # ---------------------------------------------------------------- monitoring health
+    def record_pass(self, started, finished, n_devs, ok=True, dispatch=None):
+        self.health["passes"] = (self.health.get("passes") or [])[-49:] + [
+            {"start": started.isoformat(timespec="seconds"), "end": finished.isoformat(timespec="seconds"),
+             "secs": round((finished - started).total_seconds(), 1), "devices": int(n_devs), "ok": bool(ok)}]
+        for ch, okc, msg in dispatch or []:
+            self.health.setdefault("dispatch", {})[ch] = {"ok": bool(okc), "msg": str(msg)[:120],
+                                                         "ts": finished.isoformat(timespec="seconds")}
+        posture_mark("guardian", finished)
+
+
+def guardian_insights(devs, state, approved=None):
+    """History-based events for this pass, judged against the long-term profile (call BEFORE learn()).
+    Empty while the profile is still learning."""
+    if state.learning:
+        return []
+    approved = approved or set()
+    prof = state.profile
+    devices, owner = prof.get("devices", {}), prof.get("ip_owner", {})
+    passes = max(1, int(prof.get("passes", 1)))
+    ev = []
+    now = datetime.datetime.now()
+    for d in devs:
+        k = _gkey(d)
+        r = devices.get(k)
+        mac = norm_mac(d.get("mac") or "")
+        name = _dev_name(d)
+        ip = str(d.get("ip", ""))
+        holders = owner.get(ip) or {}
+        tot = sum(holders.values())
+        if tot >= 5:
+            top, n = max(holders.items(), key=lambda t: t[1])
+            if top != k and n / tot >= 0.8 and k.startswith("mac:") and top.startswith("mac:"):
+                prev = devices.get(top, {}).get("label", top[4:])
+                ev.append(_gev("ip_reassigned", "warn", d,
+                               f"Address {ip} is usually {prev} ({top[4:]}) but is now answered by {name} "
+                               f"({mac})", 70,
+                               "Often a DHCP reshuffle or replaced device; if it's the router's address, check it."))
+        if r is None:
+            if mac and mac in approved:
+                continue
+            if _mac_is_random(mac):
+                ev.append(_gev("unexpected_device", "info", d,
+                               f"First time seen: {name} ({d.get('ip')}) - uses a private/random MAC, so it may be "
+                               "a known phone or laptop under a new address", 45,
+                               "Private MACs change; this is only worth a look if the device is unfamiliar."))
+            else:
+                ev.append(_gev("unexpected_device", "warn", d,
+                               f"Never seen before in {passes} pass(es) of history: {name} ({d.get('ip')}"
+                               + (f", {d['mac']}" if d.get("mac") else "") + ")", 85,
+                               "A device with a fixed hardware address that has not been here before."))
+            continue
+        seen = int(r.get("seen", 0))
+        known = {int(p) for p in r.get("ports", {})}
+        if seen >= GUARDIAN_LEARN_PASSES:
+            new_ports = sorted(set(d.get("ports") or []) - known)
+            if new_ports:
+                risky = [p for p in new_ports if p in RISKY_PORTS]
+                ev.append(_gev("service_new", "alert" if risky else "warn", d,
+                               f"{name}: service(s) never seen on this device before: {', '.join(map(str, new_ports))}"
+                               + (f" (risky: {', '.join(map(str, risky))})" if risky else ""), 90,
+                               f"Compared with {seen} earlier sighting(s) of this device."))
+        if seen >= 5:
+            usual = [int(p) for p, c in r.get("ports", {}).items() if c / seen >= 0.6]
+            gone = sorted(set(usual) - set(d.get("ports") or []))
+            if gone:
+                ev.append(_gev("service_gone", "warn" if any(p in (22, 80, 443, 445, 3389, 53) for p in gone) else "info", d,
+                               f"{name}: usually-open service(s) not answering now: {', '.join(map(str, gone))}", 75,
+                               "Could be a crashed or stopped service, a firewall change, or a busy device."))
+            hours = r.get("hours", {})
+            if str(now.hour) not in hours and len(hours) >= 2 and len(hours) <= 18:
+                ev.append(_gev("unusual_time", "info", d,
+                               f"{name} is on the network at an unusual hour ({now.hour:02d}:00) - "
+                               f"it is normally seen {_hours_text(hours)}", 55,
+                               "Only unusual for this device. Plenty of normal reasons (updates, overtime)."))
+    return ev
+
+
+def _hours_text(hours):
+    hs = sorted(int(h) for h in hours)
+    return f"between {hs[0]:02d}:00 and {hs[-1] + 1:02d}:00" if hs else "at other times"
+
+
+def network_config_snapshot(info, gateway_mac=""):
+    info = info or {}
+    return {"gateway": info.get("gateway") or "", "gateway_mac": norm_mac(gateway_mac or ""),
+            "dns": info.get("dns") or "", "dhcp": info.get("dhcp") or "", "network": info.get("network") or "",
+            "ip": info.get("ip") or "", "iface": info.get("iface") or ""}
+
+
+def network_config_drift(prev, cur):
+    """Configuration drift of the network itself between passes: the router's hardware address, the router
+    address, DNS servers, DHCP server, the network and this PC's own address."""
+    if not prev or not cur:
+        return []
+    ev = []
+    gw = {"ip": cur.get("gateway", ""), "mac": cur.get("gateway_mac", ""), "label": "Router / Gateway"}
+    if prev.get("gateway_mac") and cur.get("gateway_mac") and prev["gateway_mac"] != cur["gateway_mac"] \
+            and prev.get("gateway") == cur.get("gateway"):
+        ev.append(_gev("gateway_mac_changed", "alert", gw,
+                       f"The router's hardware address changed: {prev['gateway_mac']} -> {cur['gateway_mac']}", 90,
+                       "Expected after replacing the router. If nobody did, another device may be answering as "
+                       "the router - check ROUTER SCAN / the ARP check."))
+    for field, label, sev in (("gateway", "Router address", "warn"), ("dns", "DNS server(s)", "warn"),
+                              ("dhcp", "DHCP server", "warn"), ("network", "Network", "info"),
+                              ("ip", "This PC's address", "info")):
+        if prev.get(field) and cur.get(field) and prev[field] != cur[field]:
+            ev.append(_gev(f"{field}_changed" if field != "ip" else "own_ip_changed", sev, gw if field != "ip" else
+                           {"ip": cur["ip"], "label": "this PC"},
+                           f"{label} changed: {prev[field]} -> {cur[field]}", 90,
+                           "Configuration drift - fine if someone changed it on purpose."))
+    return ev
+
+
+def network_anomalies(devs, state):
+    """Network-wide anomalies against the long-term device-count history, plus one MAC on several
+    addresses in this very scan. Statistics need at least 5 passes."""
+    ev = []
+    counts = (state.profile.get("counts") or [])[-200:]
+    n = len(devs)
+    net = {"ip": "", "label": "network"}
+    if len(counts) >= 5:
+        mean = sum(counts) / len(counts)
+        sd = (sum((c - mean) ** 2 for c in counts) / len(counts)) ** 0.5
+        if n > mean + max(3 * sd, 0.5 * mean, 3):
+            ev.append(_gev("count_spike", "warn", net, f"Unusually many devices: {n} now vs about {mean:.0f} normally",
+                           70, "A meeting, guests, a new deployment - or something scanning or spoofing addresses."))
+        elif n < mean - max(3 * sd, 0.3 * mean, 3):
+            ev.append(_gev("count_drop", "warn", net, f"Many devices missing at once: {n} now vs about {mean:.0f} "
+                           "normally", 70, "A switch or Wi-Fi access point down, a power cut, or this PC on the "
+                           "wrong network/interface."))
+    by_mac = {}
+    for d in devs:
+        m = norm_mac(d.get("mac") or "")
+        if m:
+            by_mac.setdefault(m, set()).add(d.get("ip"))
+    for m, ips in by_mac.items():
+        if len(ips) > 1:
+            ev.append(_gev("mac_multi_ip", "warn", {"ip": sorted(ips)[0], "mac": m, "label": m},
+                           f"One hardware address ({m}) answers for {len(ips)} addresses: {', '.join(sorted(ips))}", 80,
+                           "Normal for routers, VPN or virtualisation hosts; otherwise worth checking (ARP spoofing "
+                           "looks like this)."))
+    return ev
+
+
+def correlate_events(events):
+    """Group related events into explanations. Correlations describe what happened together; they're not
+    verdicts. Returns [{"severity","title","why","events":[...]}]."""
+    out = []
+    hot = [e for e in events if _SEVERITY_RANK.get(e.get("severity"), 0) >= 1]
+    by_dev = {}
+    for e in hot:
+        k = e.get("mac") or e.get("ip")
+        if k:
+            by_dev.setdefault(k, []).append(e)
+    for k, es in by_dev.items():
+        kinds = {e["kind"] for e in es}
+        if len(kinds) >= 2:
+            sev = max((e["severity"] for e in es), key=lambda s: _SEVERITY_RANK.get(s, 0))
+            out.append({"severity": sev, "title": f"{len(es)} changes on {es[0].get('label') or k} in the same pass",
+                        "why": "Several things changed on one device at once - often a reinstall, update or "
+                               "replacement; look at them together.", "events": es})
+    by_port = {}
+    for e in hot:
+        if e["kind"] in ("ports_opened", "service_new"):
+            seg = re.split(r"\((?:incl|risky)", e["text"].split(":", 1)[-1])[0]
+            for p in re.findall(r"\b(\d{1,5})\b", seg):
+                by_port.setdefault(int(p), []).append(e)
+    for p, es in by_port.items():
+        devs = {e.get("ip") for e in es}
+        if len(devs) >= 3:
+            out.append({"severity": "alert" if p in RISKY_PORTS else "warn",
+                        "title": f"Port {p} opened on {len(devs)} devices at once",
+                        "why": "The same change on many devices usually has one cause - a configuration push, an "
+                               "update, or one tool/process spreading. Find the common cause.", "events": es})
+    kinds = {e["kind"] for e in hot}
+    if "gateway_mac_changed" in kinds and kinds & {"unexpected_device", "device_new", "baseline_new", "ip_reassigned",
+                                                    "mac_multi_ip"}:
+        out.append({"severity": "alert", "title": "Router identity changed while a new or re-addressed device appeared",
+                    "why": "This combination is what a device impersonating the router looks like - but it is also "
+                           "what replacing the router looks like. Confirm with whoever manages the network.",
+                    "events": [e for e in hot if e["kind"] in ("gateway_mac_changed", "unexpected_device", "device_new",
+                                                               "baseline_new", "ip_reassigned", "mac_multi_ip")]})
+    if {"count_drop"} & kinds and "own_ip_changed" in kinds:
+        out.append({"severity": "warn", "title": "Device count fell while this PC's own address changed",
+                    "why": "Probably this PC moved network or interface, not the other devices leaving.",
+                    "events": [e for e in hot if e["kind"] in ("count_drop", "own_ip_changed")]})
+    return sorted(out, key=lambda c: -_SEVERITY_RANK.get(c["severity"], 0))
+
+
+def guardian_health(state, cfg=None, interval_s=300, now=None, running=True):
+    """Health checks on the monitoring itself. Returns [(ok, text)], problems first."""
+    now = now or datetime.datetime.now()
+    cfg = cfg or {}
+    checks = []
+    passes = state.health.get("passes") or []
+    if not passes:
+        checks.append((False, "Guardian has not completed a pass yet."))
+    else:
+        last = passes[-1]
+        try:
+            age = (now - datetime.datetime.fromisoformat(last["end"])).total_seconds()
+        except (KeyError, ValueError):
+            age = 1e9
+        if running and age > 3 * max(interval_s, 60):
+            checks.append((False, f"No completed pass for {age / 60:.0f} min (expected every {interval_s / 60:g}) - "
+                                  "is this PC asleep, or is a scan stuck?"))
+        else:
+            checks.append((True, f"last pass {age / 60:.0f} min ago, {last['devices']} device(s), {last['secs']} s"))
+        if last["devices"] == 0:
+            checks.append((False, "The last pass found no devices - wrong network interface, or the network is down."))
+        slow = [p for p in passes[-5:] if p["secs"] > interval_s]
+        if slow:
+            checks.append((False, f"A pass took {slow[-1]['secs']:.0f} s, longer than the {interval_s:.0f} s "
+                                  "interval - raise the interval or scan less."))
+    try:
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+        probe = os.path.join(HISTORY_DIR, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        checks.append((True, "scan history is writable"))
+    except OSError as e:
+        checks.append((False, f"Can't write the scan history ({e}) - changes can't be tracked."))
+    channels = [c for c in ("desktop", "email_on", "webhook_on") if cfg.get(c)]
+    if not channels:
+        checks.append((False, "No alert channel is on (desktop, e-mail, webhook) - nobody will be told."))
+    if cfg.get("email_on") and not (cfg.get("smtp_host") and cfg.get("smtp_to")):
+        checks.append((False, "E-mail alerts are on but the mail server or recipient is missing."))
+    if cfg.get("webhook_on") and not cfg.get("webhook_url"):
+        checks.append((False, "Webhook alerts are on but no URL is set."))
+    for ch, r in (state.health.get("dispatch") or {}).items():
+        if not r.get("ok"):
+            checks.append((False, f"The last {ch} alert failed: {r.get('msg', '')}"))
+    if cfg.get("baseline_on") and not (guardian_baseline_load() or {}).get("devices"):
+        checks.append((False, "Baseline drift is on but no baseline is approved."))
+    if state.learning:
+        checks.append((True, f"still learning this network ({state.profile.get('passes', 0)}/{GUARDIAN_LEARN_PASSES} "
+                             "passes) - history-based checks start after that"))
+    else:
+        checks.append((True, f"long-term profile: {len(state.profile.get('devices', {}))} device(s) over "
+                             f"{state.profile.get('passes', 0)} pass(es) since {str(state.profile.get('first', ''))[:10]}"))
+    return sorted(checks, key=lambda c: c[0])
+
+
+def guardian_analyze(devs, info, state, approved=None, gateway_mac="", interval_s=300, now=None):
+    """One Advanced Guardian pass, run AFTER the classic change feed: history insights, config drift,
+    anomalies, then learning. Returns {"events": [...], "correlations": [...], "learning": bool}. The
+    caller combines these with the classic events and puts everything through state.escalate()."""
+    events = guardian_insights(devs, state, approved)
+    cfg_now = network_config_snapshot(info, gateway_mac)
+    events += network_config_drift(state.netcfg, cfg_now)
+    events += network_anomalies(devs, state)
+    learning = state.learning
+    state.learn(devs, now)
+    state.netcfg = cfg_now
+    return {"events": events, "learning": learning}
+
+
+# =====================================================================================================
+# NetScout 2.0 — NETWORK INFRASTRUCTURE SECURITY (Phase 5)
+# SNMPv3 (USM, authNoPriv - authenticated but NOT encrypted, stdlib only), VLAN visibility from managed
+# switches, network segmentation assessment, firewall policy review, rogue DHCP and rogue access point
+# detection, and DNS anomaly detection. Every check is read-only or passive, only touches addresses inside
+# the authorized scope, and reports a Finding with an honest confidence. Rogue devices are DETECTED,
+# never attacked, deauthenticated or blocked.
+# =====================================================================================================
+
+NETSEC_CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".netscout_netsec.json")
+
+# ---------------------------------------------------------------- SNMPv3 (RFC 3414 USM, RFC 7860 SHA-2)
+SNMPV3_AUTH = {                     # name: (hash constructor, MAC length in bytes)
+    "MD5": (hashlib.md5, 12),
+    "SHA": (hashlib.sha1, 12),
+    "SHA256": (hashlib.sha256, 24),
+}
+# ---------------------------------------------------------------- AES-128 (FIPS-197) for SNMPv3 privacy
+# NetScout stays standard-library-only: AES-128 is implemented here from FIPS-197 and checked against its
+# official test vectors (and NIST SP 800-38A for CFB) in the test suite. SNMPv3 privacy (RFC 3826) uses AES
+# in CFB-128 mode, which only ever needs the cipher's FORWARD direction. If the optional `cryptography`
+# package happens to be installed, it does the work instead (faster, constant-time); the result is the same.
+def _aes_build():
+    sbox = [0] * 256
+    p = q = 1
+    while True:                                   # walk GF(2^8) with generator 3 and its inverse
+        p = (p ^ (p << 1) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        sbox[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    t0, t1, t2, t3 = [], [], [], []
+    for a in range(256):
+        s1 = sbox[a]
+        s2 = ((s1 << 1) ^ (0x1B if s1 & 0x80 else 0)) & 0xFF
+        s3 = s2 ^ s1
+        w = (s2 << 24) | (s1 << 16) | (s1 << 8) | s3
+        t0.append(w)
+        t1.append(((w >> 8) | (w << 24)) & 0xFFFFFFFF)
+        t2.append(((w >> 16) | (w << 16)) & 0xFFFFFFFF)
+        t3.append(((w >> 24) | (w << 8)) & 0xFFFFFFFF)
+    return sbox, t0, t1, t2, t3
+
+
+_AES_S, _AES_T0, _AES_T1, _AES_T2, _AES_T3 = _aes_build()
+
+
+def _aes128_expand(key):
+    if len(key) != 16:
+        raise ValueError("AES-128 needs a 16-byte key")
+    S = _AES_S
+    w = [int.from_bytes(key[i:i + 4], "big") for i in range(0, 16, 4)]
+    rcon = 1
+    for i in range(4, 44):
+        t = w[i - 1]
+        if i % 4 == 0:
+            t = ((t << 8) | (t >> 24)) & 0xFFFFFFFF
+            t = (S[t >> 24] << 24) | (S[(t >> 16) & 0xFF] << 16) | (S[(t >> 8) & 0xFF] << 8) | S[t & 0xFF]
+            t ^= rcon << 24
+            rcon = ((rcon << 1) ^ (0x1B if rcon & 0x80 else 0)) & 0xFF
+        w.append(w[i - 4] ^ t)
+    return w
+
+
+def _aes128_block(w, block):
+    """Encrypt one 16-byte block with an expanded key (FIPS-197, table form)."""
+    S, T0, T1, T2, T3 = _AES_S, _AES_T0, _AES_T1, _AES_T2, _AES_T3
+    s0 = int.from_bytes(block[0:4], "big") ^ w[0]
+    s1 = int.from_bytes(block[4:8], "big") ^ w[1]
+    s2 = int.from_bytes(block[8:12], "big") ^ w[2]
+    s3 = int.from_bytes(block[12:16], "big") ^ w[3]
+    for r in range(1, 10):
+        k = 4 * r
+        s0, s1, s2, s3 = (
+            T0[s0 >> 24] ^ T1[(s1 >> 16) & 0xFF] ^ T2[(s2 >> 8) & 0xFF] ^ T3[s3 & 0xFF] ^ w[k],
+            T0[s1 >> 24] ^ T1[(s2 >> 16) & 0xFF] ^ T2[(s3 >> 8) & 0xFF] ^ T3[s0 & 0xFF] ^ w[k + 1],
+            T0[s2 >> 24] ^ T1[(s3 >> 16) & 0xFF] ^ T2[(s0 >> 8) & 0xFF] ^ T3[s1 & 0xFF] ^ w[k + 2],
+            T0[s3 >> 24] ^ T1[(s0 >> 16) & 0xFF] ^ T2[(s1 >> 8) & 0xFF] ^ T3[s2 & 0xFF] ^ w[k + 3])
+    out = b""
+    for a, b_, c, d, k in ((s0, s1, s2, s3, 40), (s1, s2, s3, s0, 41), (s2, s3, s0, s1, 42), (s3, s0, s1, s2, 43)):
+        v = ((S[a >> 24] << 24) | (S[(b_ >> 16) & 0xFF] << 16) | (S[(c >> 8) & 0xFF] << 8) | S[d & 0xFF]) ^ w[k]
+        out += v.to_bytes(4, "big")
+    return out
+
+
+def aes128_encrypt_block(key, block):
+    return _aes128_block(_aes128_expand(key), block)
+
+
+def _aes_cfb_fast(key, iv, data, decrypt):
+    try:
+        import warnings
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+        try:
+            from cryptography.hazmat.decrepit.ciphers.modes import CFB
+        except Exception:
+            from cryptography.hazmat.primitives.ciphers.modes import CFB
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            c = Cipher(algorithms.AES(key), CFB(iv))
+            ctx = c.decryptor() if decrypt else c.encryptor()
+            return ctx.update(data) + ctx.finalize()
+    except Exception:
+        return None
+
+
+def aes128_cfb(key, iv, data, decrypt=False, use_fast=True):
+    """AES-128 in CFB-128 mode (SP 800-38A), no padding: the output is exactly as long as the input."""
+    key, iv, data = bytes(key), bytes(iv), bytes(data)
+    if len(iv) != 16:
+        raise ValueError("CFB needs a 16-byte IV")
+    if use_fast:
+        r = _aes_cfb_fast(key, iv, data, decrypt)
+        if r is not None:
+            return r
+    w = _aes128_expand(key)
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        ks = _aes128_block(w, prev)
+        chunk = data[i:i + 16]
+        o = bytes(a ^ b for a, b in zip(chunk, ks))
+        out += o
+        prev = chunk if decrypt else o
+    return bytes(out)
+
+
+# privacy protocols (RFC 3826): name -> key length. DES is deliberately absent - it is broken, and
+# every switch NetScout targets that does SNMPv3 privacy at all offers AES.
+SNMPV3_PRIV = {"AES": 16}
+
+_USM_STATS = {
+    "1.3.6.1.6.3.15.1.1.1.0": "unsupported security level",
+    "1.3.6.1.6.3.15.1.1.2.0": "not in time window",
+    "1.3.6.1.6.3.15.1.1.3.0": "unknown user name",
+    "1.3.6.1.6.3.15.1.1.4.0": "unknown engine ID",
+    "1.3.6.1.6.3.15.1.1.5.0": "wrong digest (wrong password or protocol)",
+    "1.3.6.1.6.3.15.1.1.6.0": "decryption error",
+}
+
+
+def snmpv3_password_to_key(password, proto="SHA"):
+    """RFC 3414 A.2: hash a 1 MiB stream of the repeated password. The password itself never leaves here."""
+    h, _n = SNMPV3_AUTH[proto]
+    pw = password.encode("utf-8") if isinstance(password, str) else bytes(password)
+    if len(pw) < 8:
+        raise ValueError("SNMPv3 passwords must be at least 8 characters (RFC 3414)")
+    d = h()
+    reps, rest = divmod(1048576, len(pw))
+    d.update(pw * reps + pw[:rest])
+    return d.digest()
+
+
+def snmpv3_localize_key(ku, engine_id, proto="SHA"):
+    """RFC 3414 A.2: Kul = H(Ku || engineID || Ku) - a key that is only valid for this one agent."""
+    h, _n = SNMPV3_AUTH[proto]
+    return h(ku + engine_id + ku).digest()
+
+
+def _snmpv3_message(msg_id, flags, engine_id, boots, etime, user, auth_len, scoped, priv_params=b""):
+    """Build a v3 message with a zeroed authentication field. `scoped` is the msgData TLV: a plaintext
+    scopedPDU (SEQUENCE) or, with privacy, the encryptedPDU (OCTET STRING). Returns (bytes, auth_offset)."""
+    zeros = b"\x00" * auth_len
+    sec = _ber_tlv(0x30, _ber_tlv(0x04, engine_id) + _ber_int(boots) + _ber_int(etime)
+                   + _ber_tlv(0x04, user) + _ber_tlv(0x04, zeros) + _ber_tlv(0x04, priv_params))
+    head = _ber_int(3) + _ber_tlv(0x30, _ber_int(msg_id) + _ber_int(65507) + _ber_tlv(0x04, bytes([flags]))
+                                  + _ber_int(3))
+    msg = _ber_tlv(0x30, head + _ber_tlv(0x04, sec) + scoped)
+    marker = _ber_tlv(0x04, user) + _ber_tlv(0x04, zeros)
+    off = msg.find(marker) + len(_ber_tlv(0x04, user)) + (len(_ber_tlv(0x04, zeros)) - auth_len)
+    return msg, off
+
+
+def _snmpv3_parse(data):
+    """-> dict(flags, engine_id, boots, time, user, auth, auth_off, pdu_tag, reqid, error, varbinds{oid:(tag,raw)})."""
+    out = {}
+    _t, body, _ = _ber_parse(data, 0)
+    i0 = len(data) - len(body)
+    _, ver, i = _ber_parse(body, 0)
+    if int.from_bytes(ver, "big") != 3:
+        raise ValueError("not SNMPv3")
+    _, glob, i = _ber_parse(body, i)
+    j = 0
+    _, mid, j = _ber_parse(glob, j)
+    _, _maxs, j = _ber_parse(glob, j)
+    _, fl, j = _ber_parse(glob, j)
+    out["msg_id"] = int.from_bytes(mid, "big")
+    out["flags"] = fl[0] if fl else 0
+    _, secos, i = _ber_parse(body, i)
+    sec_val_off = i0 + i - len(secos)
+    _, sec, _ = _ber_parse(secos, 0)
+    s_off = len(secos) - len(sec)
+    k = 0
+    _, eid, k = _ber_parse(sec, k)
+    _, boots, k = _ber_parse(sec, k)
+    _, etime, k = _ber_parse(sec, k)
+    _, user, k = _ber_parse(sec, k)
+    _, auth, k2 = _ber_parse(sec, k)
+    privp = b""
+    if k2 < len(sec):
+        _, privp, _ = _ber_parse(sec, k2)
+    out.update(engine_id=eid, boots=int.from_bytes(boots, "big") if boots else 0,
+               time=int.from_bytes(etime, "big") if etime else 0, user=user, auth=auth,
+               auth_off=sec_val_off + s_off + k2 - len(auth), priv=privp)
+    dtag, scoped, _ = _ber_parse(body, i)
+    if dtag == 0x04:                              # encryptedPDU: the session decrypts, then parses
+        out.update(encrypted=scoped, pdu_tag=None, reqid=None, error=0, varbinds={})
+        return out
+    return _snmpv3_parse_scoped(scoped, out)
+
+
+def _snmpv3_parse_scoped(scoped, out):
+    """Fill pdu_tag, reqid, error and varbinds from a scopedPDU's contents."""
+    m = 0
+    _, _ceid, m = _ber_parse(scoped, m)
+    _, cname, m = _ber_parse(scoped, m)
+    out["context"] = cname
+    ptag, pdu, _ = _ber_parse(scoped, m)
+    out["pdu_tag"] = ptag
+    n = 0
+    _, rid, n = _ber_parse(pdu, n)
+    _, err, n = _ber_parse(pdu, n)
+    _, _eidx, n = _ber_parse(pdu, n)
+    out["reqid"] = int.from_bytes(rid, "big", signed=True)
+    out["error"] = int.from_bytes(err, "big") if err else 0
+    _, vbl, _ = _ber_parse(pdu, n)
+    vb = {}
+    p = 0
+    while p < len(vbl):
+        _, one, p = _ber_parse(vbl, p)
+        _, oidb, q = _ber_parse(one, 0)
+        xt, xv, _ = _ber_parse(one, q)
+        vb[_oid_str(oidb)] = (xt, xv)
+    out["varbinds"] = vb
+    return out
+
+
+class SNMPv3Session:
+    """One SNMPv3 conversation with one agent. Read-only: GET, GETNEXT (and GETBULK in netscout_intel).
+    Discovers the engine, localizes the key, signs every request and VERIFIES the agent's signature on
+    every reply - an unsigned or wrongly-signed reply is rejected, so nobody can feed NetScout fake data.
+
+    authNoPriv: signed, readable on the wire. authPriv (4.1, priv="AES"): every request's scoped PDU is
+    encrypted with AES-128-CFB (RFC 3826) and every reply must come back encrypted - a reply the agent
+    sends in clear is REJECTED, never accepted: a configured secure session is never silently downgraded.
+    Only keys derived from the passwords are kept, never the passwords themselves."""
+
+    def __init__(self, ip, user, password, proto="SHA", timeout=1.5, port=161, transport=None, priv=None,
+                 priv_password=None):
+        if proto not in SNMPV3_AUTH:
+            raise ValueError(f"unknown auth protocol {proto!r} (use {', '.join(SNMPV3_AUTH)})")
+        if priv is not None and priv not in SNMPV3_PRIV:
+            raise ValueError(f"unsupported privacy protocol {priv!r}: NetScout encrypts with AES-128 (RFC 3826); "
+                             "DES is not offered because it is broken - set the switch user to AES")
+        if priv is not None and len(priv_password or "") < 8:
+            raise ValueError("SNMPv3 privacy passwords must be at least 8 characters (RFC 3414)")
+        self.ip, self.port, self.timeout = ip, port, timeout
+        self.user = user.encode("utf-8")
+        self.proto = proto
+        self.priv = priv
+        self._ku = snmpv3_password_to_key(password, proto)
+        self._kp = snmpv3_password_to_key(priv_password, proto) if priv else None
+        self._kul = None
+        self._kpl = None
+        self.engine_id, self.boots, self.etime, self._t0 = b"", 0, 0, 0.0
+        self.transport = transport or self._udp
+        self.last_error = ""
+
+    def _udp(self, pkt):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(self.timeout)
+            s.sendto(pkt, (self.ip, self.port))
+            return s.recvfrom(65535)[0]
+        finally:
+            s.close()
+
+    context = b""                                 # SNMPv3 contextName (4.1: "vlan-N" for per-VLAN tables)
+
+    def _scoped(self, tag, reqid, oids):
+        vbs = b"".join(_ber_tlv(0x30, _ber_oid(o) + _ber_tlv(0x05, b"")) for o in oids)
+        pdu = _ber_tlv(tag, _ber_int(reqid) + _ber_int(0) + _ber_int(0) + _ber_tlv(0x30, vbs))
+        return _ber_tlv(0x30, _ber_tlv(0x04, self.engine_id) + _ber_tlv(0x04, self.context) + pdu)
+
+    def discover(self):
+        """Engine discovery (RFC 3414 §4): an unauthenticated empty request the agent answers with a
+        Report carrying its engine ID, boots and time. Nothing secret is sent."""
+        mid = random.randint(1, 0x7FFFFFFF)
+        pkt, _ = _snmpv3_message(mid, 0x04, b"", 0, 0, b"", 0, self._scoped(0xA0, mid, []))
+        try:
+            r = _snmpv3_parse(self.transport(pkt))
+        except (OSError, ValueError, IndexError):
+            self.last_error = "no SNMPv3 answer (port 161 closed, v3 off, or an ACL drops this PC)"
+            return False
+        if not r.get("engine_id"):
+            self.last_error = "the agent did not report an engine ID"
+            return False
+        self.engine_id, self.boots, self.etime = r["engine_id"], r["boots"], r["time"]
+        self._t0 = time.monotonic()
+        self._kul = snmpv3_localize_key(self._ku, self.engine_id, self.proto)
+        if self.priv:                             # RFC 3826 3.1.2.1: localized with the AUTH hash, first 16 bytes
+            self._kpl = snmpv3_localize_key(self._kp, self.engine_id, self.proto)[:SNMPV3_PRIV[self.priv]]
+        return True
+
+    def __repr__(self):
+        return f"<SNMPv3Session {self.ip} user={self.user.decode('utf-8', 'replace')} {self.proto}" + \
+            (f"/{self.priv}>" if self.priv else ">")         # never a key, never a password
+
+    @property
+    def level(self):
+        return "authPriv" if self.priv else "authNoPriv"
+
+    def _verify(self, data, r):
+        h, n = SNMPV3_AUTH[self.proto]
+        if not r["flags"] & 0x01 or len(r["auth"]) != n:
+            return False
+        z = data[:r["auth_off"]] + b"\x00" * n + data[r["auth_off"] + n:]
+        return hmac.compare_digest(hmac.new(self._kul, z, h).digest()[:n], r["auth"])
+
+    def request(self, tag, oids, _retry=True):
+        """Signed GET (0xA0) or GETNEXT (0xA1). Returns {oid: (tag, raw)} or None (see last_error)."""
+        if self._kul is None and not self.discover():
+            return None
+        h, n = SNMPV3_AUTH[self.proto]
+        mid = random.randint(1, 0x7FFFFFFF)
+        etime = self.etime + int(time.monotonic() - self._t0)
+        scoped = self._scoped(tag, mid, oids)
+        flags, salt = 0x05, b""
+        if self.priv:                             # RFC 3826 3.1.3: IV = boots | time | 64-bit salt
+            salt = os.urandom(8)
+            iv = self.boots.to_bytes(4, "big") + etime.to_bytes(4, "big") + salt
+            scoped = _ber_tlv(0x04, aes128_cfb(self._kpl, iv, scoped))
+            flags = 0x07
+        msg, off = _snmpv3_message(mid, flags, self.engine_id, self.boots, etime, self.user, n, scoped, salt)
+        mac = hmac.new(self._kul, msg, h).digest()[:n]
+        msg = msg[:off] + mac + msg[off + n:]
+        try:
+            data = self.transport(msg)
+            r = _snmpv3_parse(data)
+        except (OSError, ValueError, IndexError):
+            self.last_error = "no answer to the authenticated request"
+            return None
+        if r.get("encrypted") is not None:        # verify the signature BEFORE decrypting anything
+            if not self.priv:
+                self.last_error = "the agent sent an encrypted reply to an unencrypted session - rejected"
+                return None
+            if not self._verify(data, r):
+                self.last_error = "the reply's signature did not verify - reply rejected"
+                return None
+            if len(r.get("priv") or b"") != 8:
+                self.last_error = "the encrypted reply had no valid salt - rejected"
+                return None
+            iv = r["boots"].to_bytes(4, "big") + r["time"].to_bytes(4, "big") + r["priv"]
+            try:
+                plain = aes128_cfb(self._kpl, iv, r["encrypted"], decrypt=True)
+                _t, inner, _ = _ber_parse(plain, 0)
+                if _t != 0x30:
+                    raise ValueError("not a scopedPDU")
+                r = _snmpv3_parse_scoped(inner, r)
+            except (ValueError, IndexError):
+                self.last_error = "the reply could not be decrypted (wrong privacy password or protocol?)"
+                return None
+        elif self.priv and r["pdu_tag"] != 0xA8:
+            self.last_error = ("the agent answered WITHOUT encryption although this login requires it - "
+                               "reply rejected (a secure session is never downgraded)")
+            return None
+        if r["pdu_tag"] == 0xA8:                                     # Report: a USM error
+            why = next((_USM_STATS[o] for o in r["varbinds"] if o in _USM_STATS), "report")
+            if why == "not in time window" and _retry:
+                self.boots, self.etime, self._t0 = r["boots"], r["time"], time.monotonic()
+                return self.request(tag, oids, _retry=False)
+            self.last_error = why
+            return None
+        if not self._verify(data, r):
+            self.last_error = "the reply's signature did not verify - reply rejected"
+            return None
+        if r["reqid"] != mid:
+            self.last_error = "reply to a different request"
+            return None
+        if r["error"]:
+            self.last_error = f"agent error-status {r['error']}"
+            return None
+        return {o: tv for o, tv in r["varbinds"].items() if tv[0] not in (0x80, 0x81, 0x82)}
+
+    def get(self, oids):
+        return self.request(0xA0, list(oids))
+
+    def walk(self, base, limit=4096):
+        """GETNEXT walk under `base`. Returns {oid: (tag, raw)}."""
+        out, cur = {}, base
+        while len(out) < limit:
+            r = self.request(0xA1, [cur])
+            if not r:
+                break
+            oid, tv = next(iter(r.items()))
+            if not (oid == base or oid.startswith(base + ".")) or oid == cur:
+                break
+            out[oid] = tv
+            cur = oid
+        return out
+
+
+def snmp_walk_raw(ip, base, community="public", timeout=0.8, limit=4096, port=161):
+    """v2c GETNEXT walk returning raw (tag, bytes) values - port bitmaps survive, unlike snmp_walk."""
+    out, cur = {}, base
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        while len(out) < limit:
+            rid = random.randint(1, 0x7FFFFFFF)
+            pdu = _ber_tlv(0xA1, _ber_int(rid) + _ber_int(0) + _ber_int(0)
+                           + _ber_tlv(0x30, _ber_tlv(0x30, _ber_oid(cur) + _ber_tlv(0x05, b""))))
+            s.sendto(_ber_tlv(0x30, _ber_int(1) + _ber_tlv(0x04, community.encode()) + pdu), (ip, port))
+            try:
+                data = s.recvfrom(65535)[0]
+            except OSError:
+                break
+            vals = _snmp_raw_values(data)
+            if not vals:
+                break
+            oid, tv = next(iter(vals.items()))
+            if not oid.startswith(base + ".") or oid == cur or tv[0] in (0x80, 0x81, 0x82):
+                break
+            out[oid] = tv
+            cur = oid
+    finally:
+        s.close()
+    return out
+
+
+# ---------------------------------------------------------------- VLAN visibility (Q-BRIDGE-MIB)
+_Q_VLAN_NAME = "1.3.6.1.2.1.17.7.1.4.3.1.1"       # dot1qVlanStaticName.<vlan>
+_Q_EGRESS = "1.3.6.1.2.1.17.7.1.4.2.1.4"          # dot1qVlanCurrentEgressPorts.<timemark>.<vlan>
+_Q_UNTAGGED = "1.3.6.1.2.1.17.7.1.4.2.1.5"        # dot1qVlanCurrentUntaggedPorts.<timemark>.<vlan>
+_Q_PVID = "1.3.6.1.2.1.17.7.1.4.5.1.1"            # dot1qPvid.<bridge port>
+_BRIDGE_IF = "1.3.6.1.2.1.17.1.4.1.2"             # dot1dBasePortIfIndex.<bridge port>
+_IF_NAME = "1.3.6.1.2.1.31.1.1.1.1"               # ifName.<ifIndex>
+
+
+def _portlist(raw):
+    """A Q-BRIDGE PortList bitmap -> set of bridge port numbers (bit 1 = the first octet's high bit)."""
+    return {i * 8 + b + 1 for i, byte in enumerate(raw or b"") for b in range(8) if byte & (0x80 >> b)}
+
+
+def vlan_inventory(walk):
+    """VLANs on one managed switch. `walk(base)` returns {oid: (tag, raw)} (v2c or v3). Returns
+    {"vlans": {id: {"name", "untagged": [port], "tagged": [port]}}, "pvid": {port: vlan}, "ok": bool}."""
+    def last(oid, base):
+        return oid[len(base) + 1:]
+
+    names = {int(last(o, _Q_VLAN_NAME)): _snmp_scalar(t, v) for o, (t, v) in walk(_Q_VLAN_NAME).items()}
+    egress = {int(last(o, _Q_EGRESS).split(".")[-1]): _portlist(v) for o, (t, v) in walk(_Q_EGRESS).items()}
+    untag = {int(last(o, _Q_UNTAGGED).split(".")[-1]): _portlist(v) for o, (t, v) in walk(_Q_UNTAGGED).items()}
+    pvid = {int(last(o, _Q_PVID)): _snmp_scalar(t, v) for o, (t, v) in walk(_Q_PVID).items()}
+    ifidx = {int(last(o, _BRIDGE_IF)): _snmp_scalar(t, v) for o, (t, v) in walk(_BRIDGE_IF).items()}
+    ifname = {int(last(o, _IF_NAME)): _snmp_scalar(t, v) for o, (t, v) in walk(_IF_NAME).items()} if ifidx else {}
+
+    def pname(bp):
+        ix = ifidx.get(bp)
+        return ifname.get(ix, f"port {bp}") if isinstance(ix, int) else f"port {bp}"
+
+    vlans = {}
+    for vid in sorted(set(names) | set(egress) | set(untag)):
+        u = untag.get(vid, set())
+        t = egress.get(vid, set()) - u
+        vlans[vid] = {"name": names.get(vid) or f"VLAN {vid}", "untagged": [pname(p) for p in sorted(u)],
+                      "tagged": [pname(p) for p in sorted(t)], "_u": u, "_t": t}
+    return {"vlans": vlans, "pvid": {pname(bp): v for bp, v in pvid.items()},
+            "ok": bool(vlans or pvid)}
+
+
+def vlan_findings(switch, inv):
+    """Read-only observations about a switch's VLAN layout, as Findings."""
+    out = []
+    if not inv.get("ok"):
+        return out
+    vl = inv["vlans"]
+    access_v1 = [p for p, v in inv["pvid"].items() if v == 1]
+    if len(vl) <= 1:
+        out.append(Finding("segmentation", "No VLANs in use - one flat network", switch, "medium", 85,
+                           description="Every port is in the same network, so any device can reach any other.",
+                           evidence=[f"{len(inv['pvid'])} port(s), VLANs: {', '.join(map(str, vl)) or 'none'}"],
+                           source="vlan", remediation="Separate guests, IoT/cameras, servers and staff into their "
+                                                      "own VLANs and filter traffic between them."))
+    elif access_v1:
+        out.append(Finding("segmentation", "Ports still on the default VLAN 1", switch, "low", 85,
+                           description="Ports left in VLAN 1 usually weren't assigned on purpose; VLAN 1 is also "
+                                       "the switch's management VLAN on many models.",
+                           evidence=[f"{len(access_v1)} port(s): " + ", ".join(access_v1[:20])
+                                     + (" ..." if len(access_v1) > 20 else "")],
+                           source="vlan", remediation="Move unused ports to a dead VLAN and used ones to their "
+                                                      "proper VLAN."))
+    if len(vl) >= 3:
+        for p in sorted({p for v in vl.values() for p in v["tagged"]}):
+            carried = [vid for vid, v in vl.items() if p in v["tagged"]]
+            if len(carried) >= max(3, int(0.9 * len(vl))) and 1 in [vid for vid, v in vl.items() if p in v["untagged"]]:
+                out.append(Finding("segmentation", f"Trunk {p} carries every VLAN with VLAN 1 as native", switch,
+                                   "low", 75, description="A trunk with the default native VLAN is the classic "
+                                   "setup for VLAN hopping; fine only if the far end is your own switch.",
+                                   evidence=[f"tagged: {', '.join(map(str, carried))}; untagged: 1"], source="vlan",
+                                   remediation="Set an unused native VLAN on trunks and prune VLANs not needed."))
+    return out
+
+
+# ---------------------------------------------------------------- configuration (zones, approvals, SNMPv3)
+def netsec_config_load():
+    c = _load_json(NETSEC_CONFIG_FILE, {}) or {}
+    c.setdefault("zones", [])
+    c.setdefault("dhcp_approved", [])
+    c.setdefault("wifi_ssids", [])
+    c.setdefault("wifi_bssids", [])
+    c.setdefault("dns_trusted", ["1.1.1.1", "9.9.9.9"])
+    c.setdefault("snmpv3", {})
+    return c
+
+
+def netsec_config_save(cfg):
+    durable_write_json(NETSEC_CONFIG_FILE, cfg, private=True)
+
+
+def snmpv3_set_login(ip, user, password, proto="SHA", priv=None, priv_password=None):
+    """Store an SNMPv3 login for one switch. The passwords are sealed by the OS credential store (DPAPI /
+    Keychain / Secret Service) where available - never stored in clear text if that is possible, never
+    logged, never shown again. priv="AES" (4.1) adds encryption (authPriv, RFC 3826)."""
+    if proto not in SNMPV3_AUTH:
+        return False, f"Unknown protocol {proto} - use {', '.join(SNMPV3_AUTH)}."
+    if len(password or "") < 8:
+        return False, "SNMPv3 passwords are at least 8 characters."
+    if priv is not None and priv not in SNMPV3_PRIV:
+        return False, (f"Unsupported privacy protocol {priv}: NetScout encrypts with AES-128 (RFC 3826). DES is not "
+                       "offered because it is broken - set the switch user to AES.")
+    if priv is not None and len(priv_password or "") < 8:
+        return False, "SNMPv3 privacy passwords are at least 8 characters."
+    ipaddress.ip_address(ip)
+    cfg = netsec_config_load()
+    rec = {"user": user, "proto": proto, "secret": _secret_seal(password, account=f"snmpv3:{ip}")}
+    if priv:
+        rec.update(priv=priv, priv_secret=_secret_seal(priv_password, account=f"snmpv3priv:{ip}"))
+    cfg["snmpv3"][ip] = rec
+    netsec_config_save(cfg)
+    level = f"authPriv {priv}-128" if priv else "authNoPriv"
+    audit_log("snmpv3 login saved", target=ip, method="snmpv3", command=f"user {user} ({proto}, {level})")
+    return True, (f"Saved the SNMPv3 login for {ip} ({proto}, authenticated and encrypted with {priv}-128)." if priv
+                  else f"Saved the SNMPv3 login for {ip} ({proto}, authenticated - not encrypted).")
+
+
+def snmpv3_session_for(ip, cfg=None, transport=None):
+    rec = (cfg or netsec_config_load())["snmpv3"].get(ip)
+    if not rec:
+        return None
+    pw = _secret_open(rec["secret"])
+    if not pw:
+        return None
+    if rec.get("priv"):                           # encrypted login: without its key there is no session at all
+        pw2 = _secret_open(rec.get("priv_secret") or "")
+        if not pw2:
+            return None
+        return SNMPv3Session(ip, rec["user"], pw, rec.get("proto", "SHA"), transport=transport, priv=rec["priv"],
+                             priv_password=pw2)
+    return SNMPv3Session(ip, rec["user"], pw, rec.get("proto", "SHA"), transport=transport)
+
+
+# ---------------------------------------------------------------- segmentation
+def _tcp_connect_ok(ip, port, timeout=0.6):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+SEGMENT_PORTS = (22, 23, 80, 443, 445, 3389, 5985, 5900, 161, 3306, 1433, 8080)
+
+
+def segmentation_check(zones, devices, my_ip, scope=None, local_networks=(), probe=None, per_zone=6,
+                       ports=SEGMENT_PORTS, cancel=None):
+    """Can THIS computer reach the management/service ports of networks its own zone should not reach?
+    zones: [{"name", "cidr", "may_reach": [zone names]}]. Only hosts that the last scan found and that lie
+    inside the authorized scope are probed, a handful per zone, with one plain TCP connect per port (UDP
+    161 counted only if SNMP answered in the scan). Returns {"my_zone", "matrix": [...], "findings": [...]}."""
+    probe = probe or (lambda ip, port: _tcp_connect_ok(ip, port, 0.6))
+    nets = []
+    for z in zones or []:
+        try:
+            nets.append((z, ipaddress.ip_network(z["cidr"], strict=False)))
+        except (KeyError, ValueError):
+            continue
+    me = next((z for z, n in nets if my_ip and ipaddress.ip_address(my_ip) in n), None)
+    res = {"my_zone": me["name"] if me else "", "matrix": [], "findings": []}
+    if not me:
+        return res
+    allowed = set(me.get("may_reach") or []) | {me["name"]}
+    for z, net in nets:
+        if z is me:
+            continue
+        hosts = [d for d in devices or [] if d.get("ip") and ipaddress.ip_address(d["ip"]) in net]
+        if scope is not None:
+            hosts = [d for d in hosts if scope.in_scope(d["ip"], local_networks)]
+        reach = []
+        for d in hosts[:per_zone]:
+            if cancel is not None and cancel.is_set():
+                break
+            open_p = [p for p in ports if p != 161 and probe(d["ip"], p)]
+            if 161 in ports and d.get("snmp_descr"):
+                open_p.append(161)
+            if open_p:
+                reach.append((d["ip"], open_p))
+        expected = z["name"] in allowed
+        res["matrix"].append({"to": z["name"], "cidr": str(net), "tested": len(hosts[:per_zone]),
+                              "reachable": reach, "expected": expected})
+        if reach and not expected:
+            risky = sorted({p for _ip, ps in reach for p in ps if p in RISKY_PORTS or p in (3389, 445, 22, 5985)})
+            res["findings"].append(Finding(
+                "segmentation", f"Zone '{me['name']}' can reach zone '{z['name']}'", z["cidr"],
+                "high" if risky else "medium", 92,
+                description=f"Your zone rules say '{me['name']}' should not reach '{z['name']}', but this PC "
+                            f"connected to {len(reach)} host(s) there.",
+                evidence=[f"{ip}: ports {', '.join(map(str, ps))}" for ip, ps in reach[:10]], source="segmentation",
+                remediation=f"Add a firewall/ACL rule between {me['cidr']} and {z['cidr']} (or update the zone "
+                            "rules if this access is intended)."))
+    return res
+
+
+# ---------------------------------------------------------------- firewall policy review
+FW_RISKY = {21: "FTP", 23: "Telnet", 135: "RPC", 139: "NetBIOS", 445: "SMB", 1433: "SQL Server",
+            3306: "MySQL", 3389: "Remote Desktop", 5900: "VNC", 5985: "WinRM", 161: "SNMP"}
+_FW_PS = ("$ErrorActionPreference='SilentlyContinue';"
+          "$p=Get-NetFirewallProfile|%{[pscustomobject]@{n=[string]$_.Name;on=[string]$_.Enabled;"
+          "inb=[string]$_.DefaultInboundAction}};"
+          "$r=Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow|%{$f=$_|Get-NetFirewallPortFilter;"
+          "$a=$_|Get-NetFirewallAddressFilter;[pscustomobject]@{n=$_.DisplayName;prof=[string]$_.Profile;"
+          "proto=[string]$f.Protocol;port=($f.LocalPort -join ',');rip=($a.RemoteAddress -join ',')}};"
+          "@{profiles=@($p);rules=@($r)}|ConvertTo-Json -Depth 4 -Compress")
+
+
+def _fw_ports(spec):
+    out = set()
+    for part in str(spec or "").replace(" ", "").split(","):
+        if part.isdigit():
+            out.add(int(part))
+        elif "-" in part and all(x.isdigit() for x in part.split("-", 1)):
+            a, b = (int(x) for x in part.split("-", 1))
+            out |= {p for p in FW_RISKY if a <= p <= b}
+    return out
+
+
+def firewall_review_windows(data):
+    """Findings from the Windows firewall JSON produced by _FW_PS (locale-independent)."""
+    out = []
+    for p in data.get("profiles") or []:
+        if str(p.get("on")).lower() in ("false", "0"):
+            out.append(Finding("firewall", f"Windows Firewall is OFF for the {p.get('n')} profile", "this PC",
+                               "high", 95, source="firewall", evidence=[f"{p.get('n')}: Enabled={p.get('on')}"],
+                               remediation="Turn the firewall on for every profile."))
+        elif str(p.get("inb")).lower() == "allow":
+            out.append(Finding("firewall", f"{p.get('n')} profile allows all incoming traffic by default",
+                               "this PC", "high", 95, source="firewall",
+                               evidence=[f"DefaultInboundAction={p.get('inb')}"],
+                               remediation="Set the default inbound action to Block."))
+    for r in data.get("rules") or []:
+        anyone = str(r.get("rip", "")).strip().lower() in ("any", "*", "")
+        if not anyone:
+            continue
+        port, proto = str(r.get("port", "")), str(r.get("proto", "")).lower()
+        public = any(x in str(r.get("prof", "")) for x in ("Public", "Any")) or str(r.get("prof")) in ("", "0")
+        if port.strip().lower() in ("any", "") and proto in ("any", "", "256"):
+            out.append(Finding("firewall", f"Rule '{r.get('n')}' allows ANY port from ANYWHERE", "this PC",
+                               "high" if public else "medium", 92, source="firewall",
+                               evidence=[f"profiles {r.get('prof')}, protocol {r.get('proto')}, remote {r.get('rip')}"],
+                               remediation="Restrict the rule to the ports and addresses it needs, or remove it."))
+            continue
+        hits = sorted(p for p in _fw_ports(port) if p in FW_RISKY)
+        if hits:
+            out.append(Finding("firewall", f"Rule '{r.get('n')}' opens {', '.join(FW_RISKY[p] for p in hits)} to "
+                                           f"anyone{' on public networks' if public else ''}", "this PC",
+                               "medium" if public else "low", 90, source="firewall",
+                               evidence=[f"ports {port}/{r.get('proto')}, profiles {r.get('prof')}, remote {r.get('rip')}"],
+                               remediation="Limit the rule's remote addresses to your own network (e.g. LocalSubnet)."))
+    return out
+
+
+def firewall_review_iptables(text):
+    out = []
+    if re.search(r"^-P INPUT ACCEPT\s*$", text, re.M):
+        open_any = [ln for ln in text.splitlines() if ln.startswith("-A INPUT") and "-j DROP" not in ln
+                    and "-j REJECT" not in ln]
+        if not any("-j DROP" in ln or "-j REJECT" in ln for ln in text.splitlines() if ln.startswith("-A INPUT")):
+            out.append(Finding("firewall", "Incoming traffic is accepted by default (INPUT policy ACCEPT, no "
+                                           "drop rule)", "this PC", "high", 92, source="firewall",
+                               evidence=["-P INPUT ACCEPT"] + open_any[:3],
+                               remediation="Default-deny incoming (e.g. ufw default deny incoming)."))
+    for ln in text.splitlines():
+        m = re.search(r"--dport (\d+)", ln)
+        if ln.startswith("-A INPUT") and m and "-j ACCEPT" in ln and " -s " not in ln:
+            p = int(m.group(1))
+            if p in FW_RISKY:
+                out.append(Finding("firewall", f"{FW_RISKY[p]} (port {p}) is accepted from anywhere", "this PC",
+                                   "medium", 90, source="firewall", evidence=[ln.strip()],
+                                   remediation="Add '-s <your network>' to the rule or remove it."))
+    return out
+
+
+def firewall_review_ufw(text):
+    out = []
+    if re.search(r"Status:\s*inactive", text, re.I):
+        return [Finding("firewall", "ufw firewall is inactive", "this PC", "high", 95, source="firewall",
+                        evidence=["Status: inactive"], remediation="sudo ufw enable (after allowing SSH if needed).")]
+    if re.search(r"Default:\s*allow \(incoming\)", text, re.I):
+        out.append(Finding("firewall", "ufw allows incoming traffic by default", "this PC", "high", 95,
+                           source="firewall", evidence=["Default: allow (incoming)"],
+                           remediation="sudo ufw default deny incoming"))
+    for ln in text.splitlines():
+        m = re.match(r"\s*(\d+)(?:/\w+)?\s+ALLOW(?: IN)?\s+Anywhere", ln)
+        if m and int(m.group(1)) in FW_RISKY:
+            p = int(m.group(1))
+            out.append(Finding("firewall", f"{FW_RISKY[p]} (port {p}) allowed from anywhere", "this PC", "medium", 90,
+                               source="firewall", evidence=[ln.strip()],
+                               remediation=f"sudo ufw delete allow {p}; allow it from your network only."))
+    return out
+
+
+def firewall_review_macos(globalstate, stealth="", blockall="", allowsigned=""):
+    out = []
+    if "disabled" in globalstate.lower() or "state = 0" in globalstate.lower():
+        out.append(Finding("firewall", "macOS firewall is turned off", "this PC", "high", 95, source="firewall",
+                           evidence=[globalstate.strip()[:120]],
+                           remediation="System Settings > Network > Firewall > on."))
+        return out
+    if stealth and "disabled" in stealth.lower():
+        out.append(Finding("firewall", "Stealth mode is off (the Mac answers pings and probes)", "this PC", "low", 90,
+                           source="firewall", evidence=[stealth.strip()[:120]],
+                           remediation="Firewall Options > Enable stealth mode."))
+    if allowsigned and "enabled" in allowsigned.lower():
+        out.append(Finding("firewall", "Signed apps are allowed in automatically", "this PC", "info", 90,
+                           source="firewall", evidence=[allowsigned.strip()[:120]],
+                           remediation="Optional: turn off 'Automatically allow signed software' to review each."))
+    return out
+
+
+def firewall_review():
+    """Review this PC's firewall POLICY (not only whether it is on). Read-only. Returns (findings, note)."""
+    try:
+        if OS == "Windows":
+            raw = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _FW_PS], timeout=90)
+            data = json.loads(raw) if raw.strip() else {}
+            if isinstance(data.get("rules"), dict):
+                data["rules"] = [data["rules"]]
+            return firewall_review_windows(data), f"{len(data.get('rules') or [])} inbound allow rule(s) reviewed"
+        if OS == "Darwin":
+            fw = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+            if not os.path.exists(fw):
+                return [], "macOS firewall tool not found"
+            return firewall_review_macos(run([fw, "--getglobalstate"]), run([fw, "--getstealthmode"]),
+                                         run([fw, "--getblockall"]), run([fw, "--getallowsigned"])), "application firewall reviewed"
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            st = firewall_status()
+            f = [] if st.get("on") is not False else [Finding("firewall", "No active firewall found", "this PC", "high",
+                                                             80, source="firewall", evidence=[st.get("detail", "")])]
+            return f, "reading the rules needs root - run NetScout with sudo for a full rule review"
+        if shutil.which("ufw"):
+            t = run(["ufw", "status", "verbose"])
+            if t.strip():
+                return firewall_review_ufw(t), "ufw rules reviewed"
+        if shutil.which("iptables"):
+            return firewall_review_iptables(run(["iptables", "-S"])), "iptables rules reviewed"
+        return [], "no ufw / iptables found"
+    except (ValueError, OSError) as e:
+        return [], f"could not read the firewall policy ({e})"
+
+
+# ---------------------------------------------------------------- rogue DHCP / rogue access points
+def dhcp_findings(servers, approved=(), gateway=""):
+    """Every DHCP server that answered, judged against the approved list (or, with none approved, the
+    gateway). A server that answered is a fact, so an unapproved one is 'confirmed'."""
+    approved = set(approved or [])
+    out = []
+    srv = [s.get("server") or s.get("from") for s in servers or [] if s.get("server") or s.get("from")]
+    if not srv:
+        return out
+    if approved:
+        bad = [s for s in srv if s not in approved]
+    elif len(set(srv)) > 1:
+        bad = [s for s in srv if s != gateway] if gateway in srv else srv
+    else:
+        bad = []
+    for s in sorted(set(bad)):
+        rec = next((x for x in servers if (x.get("server") or x.get("from")) == s), {})
+        out.append(Finding("rogue", f"Unapproved DHCP server {s}", s, "high", 95,
+                           description="This server answered a DHCP request. Clients that take its offer get its "
+                                       "gateway and DNS - often a home router plugged in backwards or a lab VM.",
+                           evidence=[f"offered {rec.get('offered', '?')}, gateway {rec.get('router', '?')}, "
+                                     f"DNS {', '.join(rec.get('dns') or []) or '?'}"], source="dhcp",
+                           remediation="Find it (SWITCH PORT FINDER), unplug or disable its DHCP; enable DHCP "
+                                       "snooping on managed switches. APPROVE it if it is legitimate."))
+    return out
+
+
+def _ssid_lookalike(a, b):
+    a, b = a.lower().strip(), b.lower().strip()
+    if a == b or not a or not b:
+        return False
+    if a.replace(" ", "").replace("-", "").replace("_", "") == b.replace(" ", "").replace("-", "").replace("_", ""):
+        return True
+    if abs(len(a) - len(b)) > 2:
+        return False
+    prev = list(range(len(b) + 1))                          # Levenshtein distance <= 2
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] <= 2 and len(a) >= 5
+
+
+def ap_findings(aps, own_ssids=(), own_bssids=()):
+    """Rogue / evil-twin access points, judged against YOUR network names and approved radios, plus the
+    existing in-SSID consistency check. Detection only - nothing is sent to these access points."""
+    own_ssids = [s for s in own_ssids or [] if s]
+    own_b = {b.lower() for b in own_bssids or []}
+    out = []
+    for a in aps or []:
+        ssid, bssid = a.get("ssid", ""), (a.get("bssid") or "").lower()
+        open_ = str(a.get("security", "")).lower() in ("open", "none", "")
+        if ssid in own_ssids and own_b and bssid and bssid not in own_b:
+            out.append(Finding("rogue", f"Unknown radio broadcasting your network '{ssid}'", bssid,
+                               "high" if open_ else "medium", 70 if not open_ else 80,
+                               description="This access point uses one of your network names but isn't one of your "
+                                           "approved radios - a new access point of yours, or an evil twin.",
+                               evidence=[f"BSSID {bssid}, {a.get('security')}, signal {a.get('sig')}, "
+                                         f"channel {a.get('channel')}"], source="wifi",
+                               remediation="If it's yours, APPROVE WIFI. Otherwise locate it by signal strength."))
+        for own in own_ssids:
+            if _ssid_lookalike(ssid, own):
+                out.append(Finding("rogue", f"Look-alike network '{ssid}' (yours is '{own}')", bssid or ssid,
+                                   "high" if open_ else "medium", 60,
+                                   description="A name this close to yours is a common trick to get devices or "
+                                               "people to join the wrong network.",
+                                   evidence=[f"{a.get('security')}, signal {a.get('sig')}"], source="wifi",
+                                   remediation="Tell users the exact network name; find the source by signal."))
+    rated = [dict(a, risk=a.get("risk") or ("OPEN" if str(a.get("security", "")).lower() in ("open", "none", "")
+                                              else "WEAK" if "wep" in str(a.get("security", "")).lower() else "OK"))
+             for a in aps or []]
+    for r in rogue_aps(rated):
+        out.append(Finding("rogue", f"Inconsistent radios for '{r['ssid']}'", r["ssid"],
+                           "high" if r["severity"] == "HIGH" else "medium", 55, description=r["why"],
+                           evidence=[", ".join(r.get("bssids") or [])[:200]], source="wifi",
+                           remediation="Compare the BSSIDs against your access points' labels."))
+    return out
+
+
+# ---------------------------------------------------------------- DNS anomalies
+DNS_CANARIES = {"one.one.one.one": {"1.1.1.1", "1.0.0.1"}, "dns.google": {"8.8.8.8", "8.8.4.4"},
+                "dns.quad9.net": {"9.9.9.9", "149.112.112.112"}}
+DNS_PUBLIC_NAMES = ("www.microsoft.com", "www.wikipedia.org", "github.com")
+
+
+def _is_private_ip(v):
+    try:
+        a = ipaddress.ip_address(v)
+        return a.is_private or a.is_loopback or a.is_link_local or a.is_unspecified
+    except ValueError:
+        return False
+
+
+def dns_anomalies(resolver=None, query=None, trusted=("1.1.1.1", "9.9.9.9")):
+    """DNS checks against the resolver this PC actually uses. query(name, server) -> (ips, rcode_name) and
+    can be injected for testing. Read-only lookups only. Returns (findings, notes)."""
+    def default_query(name, server):
+        recs, meta = dns_query(name, "A", server, timeout=2.5)
+        return [r[2] for r in recs if r[1] == "A"], meta.get("rcode_name") or meta.get("error") or ""
+    q = query or default_query
+    server = resolver or _default_resolver()
+    out, notes = [], []
+    for name, good in DNS_CANARIES.items():
+        ips, rc = q(name, server)
+        if not ips:
+            notes.append(f"{name}: no answer ({rc})")
+            continue
+        if not set(ips) & good:
+            out.append(Finding("dns", f"DNS answers for {name} are wrong", server, "high", 85,
+                               description="This name has fixed, well-known addresses. Your resolver returned "
+                                           "different ones - DNS is being redirected (hijacking, a filtering "
+                                           "product, or a captive portal).",
+                               evidence=[f"{name} -> {', '.join(ips)} (expected {', '.join(sorted(good))})"],
+                               source="dns", remediation="Check the router's DNS settings and the DHCP-provided "
+                                                         "DNS server; compare with a trusted resolver."))
+    for name in DNS_PUBLIC_NAMES:
+        ips, _rc = q(name, server)
+        priv = [i for i in ips if _is_private_ip(i)]
+        if priv:
+            out.append(Finding("dns", f"Public name {name} resolves to a private address", server, "high", 85,
+                               description="A public website pointing into your own network is how DNS rebinding "
+                                           "and local redirection look.",
+                               evidence=[f"{name} -> {', '.join(priv)}"], source="dns",
+                               remediation="Find out which DNS server gave this answer and why."))
+    tag = "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(14))
+    for name in (f"ns-check-{tag}.invalid", f"ns-check-{tag}.example"):
+        ips, rc = q(name, server)
+        if ips:
+            out.append(Finding("dns", "Your DNS server invents answers for names that don't exist", server,
+                               "medium", 90,
+                               description="Names that cannot exist resolved anyway. Typical of ISP or router "
+                                           "'search help' redirection - it breaks error handling and can leak "
+                                           "typos to a third party.",
+                               evidence=[f"{name} -> {', '.join(ips)}"], source="dns",
+                               remediation="Turn off NXDOMAIN redirection or use a different resolver."))
+            break
+    for t in trusted or []:
+        if t == server:
+            continue
+        ips, rc = q("one.one.one.one", t)
+        if not ips:
+            notes.append(f"trusted resolver {t} unreachable ({rc}) - outbound DNS may be blocked (that can be "
+                         "intentional)")
+    return out, notes
+
+
+# ---------------------------------------------------------------- the whole assessment
+def netsec_assess(devices, info, manager=None, scope=None, cfg=None, aps=None, dhcp=None, run_dhcp=True,
+                  run_dns=True, run_fw=True, snmp_transport=None, log=print, cancel=None):
+    """All Phase 5 checks. Results are ingested as Findings when a manager is given. Returns a dict of
+    sections for the UI: {section: {"ok": bool, "note": str, "findings": [...], ...}}."""
+    cfg = cfg or netsec_config_load()
+    info = info or {}
+    nets = [info.get("network")] if info.get("network") else []
+    res, allf = {}, []
+
+    def sec(name, findings, note="", **extra):
+        res[name] = dict(findings=findings, note=note, **extra)
+        allf.extend(findings)
+
+    # SNMPv3 + VLANs
+    sw = []
+    for ip, _rec in sorted(cfg.get("snmpv3", {}).items()):
+        if scope is not None and not scope.in_scope(ip, nets):
+            sw.append({"ip": ip, "ok": False, "note": "outside the authorized scope - skipped"})
+            continue
+        s = snmpv3_session_for(ip, cfg, transport=snmp_transport)
+        if s is None:
+            sw.append({"ip": ip, "ok": False, "note": "saved login could not be unlocked"})
+            continue
+        sysd = s.get(["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"])
+        if not sysd:
+            sw.append({"ip": ip, "ok": False, "note": s.last_error})
+            continue
+        inv = vlan_inventory(s.walk)
+        name = _snmp_scalar(*sysd.get("1.3.6.1.2.1.1.5.0", (0x04, b""))) or ip
+        sw.append({"ip": ip, "ok": True, "name": name, "descr": _snmp_scalar(*sysd.get("1.3.6.1.2.1.1.1.0", (0x04, b""))),
+                   "vlans": inv["vlans"], "pvid": inv["pvid"], "note": "SNMPv3 " + s.proto + " (authenticated)"})
+        allf.extend(vlan_findings(ip, inv))
+    v2_switches = [d["ip"] for d in devices or [] if d.get("snmp_descr") and (d.get("type") in ("SWITCH", "ROUTER")
+                                                                            or "switch" in str(d.get("snmp_descr")).lower())]
+    for ip in v2_switches:
+        allf.append(Finding("snmp", "Answers SNMP v1/v2c (community string, no authentication)", ip, "medium", 92,
+                            description="Anyone on the network who guesses the community can read this device's "
+                                        "configuration tables.", source="snmp",
+                            evidence=[str(next((d.get("snmp_descr") for d in devices if d.get("ip") == ip), ""))[:120]],
+                            remediation="Use SNMPv3 with authentication and turn v1/v2c off (or restrict it by ACL)."))
+    res["switches"] = {"findings": [], "note": (f"{sum(1 for x in sw if x['ok'])}/{len(sw)} switch(es) read over SNMPv3"
+                                                if sw else "no SNMPv3 switch configured - add one with SNMPv3 LOGIN"),
+                       "switches": sw}
+
+    # segmentation
+    if cfg.get("zones"):
+        seg = segmentation_check(cfg["zones"], devices, info.get("ip", ""), scope, nets, cancel=cancel)
+        sec("segmentation", seg["findings"], f"this PC is in zone '{seg['my_zone'] or '?'}'", matrix=seg["matrix"],
+            my_zone=seg["my_zone"])
+    else:
+        sec("segmentation", [], "no zones defined - add them with ZONES to test segmentation", matrix=[])
+
+    # firewall
+    if run_fw:
+        f, note = firewall_review()
+        sec("firewall", f, note)
+
+    # DHCP
+    if run_dhcp:
+        if dhcp is None:
+            dhcp = dhcp_servers(seconds=4.0, log=lambda m: None, cancel=cancel)
+            if isinstance(dhcp, tuple):                    # (servers, error) when the probe couldn't be sent
+                dhcp = dhcp[0]
+        servers = dhcp if isinstance(dhcp, list) else []
+        sec("dhcp", dhcp_findings(servers, cfg.get("dhcp_approved"), info.get("gateway", "")),
+            f"{len(servers)} DHCP server(s) answered", servers=servers)
+
+    # Wi-Fi
+    if aps is not None:
+        sec("wifi", ap_findings(aps, cfg.get("wifi_ssids"), cfg.get("wifi_bssids")),
+            f"{len(aps)} access point(s) in range" + ("" if cfg.get("wifi_ssids") else
+                                                      " - APPROVE WIFI to name your own networks"))
+
+    # DNS
+    if run_dns:
+        f, notes = dns_anomalies(None, None, cfg.get("dns_trusted"))
+        sec("dns", f, "; ".join(notes) or ("resolver answers look normal" if not f else
+                                           f"checked the resolver this PC uses ({_default_resolver()})"))
+
+    n_new = manager.ingest_many(allf) if manager is not None else 0
+    res["_summary"] = {"findings": len(allf), "new": n_new}
+    for src, ran in (("netsec", True), ("firewall", run_fw), ("wifi", aps is not None), ("dhcp", run_dhcp),
+                     ("dns", run_dns)):
+        if ran:
+            posture_mark(src)
+    log(f"Network security: {len(allf)} finding(s), {n_new} new.")
+    return res
+
+
+# =====================================================================================================
+# NetScout 2.0 — THREAT HUNTING (Phase 6)
+# Traffic METADATA only (who talked to whom, which port, how much, when; DNS query names) from two sources:
+#   - this PC's own connection table (no admin needed; names the program behind each connection), and
+#   - the existing passive packet capture (receive-only; needs admin).
+# Flows are aggregated per hour into a local SQLite history (90 days), plus a short (72 h) list of
+# connection times for timing analysis. Only traffic with at least one end inside the authorized scope is
+# kept. Hunts look for patterns worth a human look - regular check-ins (beaconing), lateral fan-out, port
+# scans, risky outbound ports, plaintext logins, DNS tunnelling, DNS bypass, unusual upload volume - and
+# report them as SUSPECTED with the innocent explanations alongside. Nothing is blocked or changed.
+# =====================================================================================================
+
+FLOW_DB = os.path.join(os.path.expanduser("~"), ".netscout_flows.db")
+FLOW_KEEP_DAYS = 90
+FLOW_EVENT_KEEP_H = 72
+HUNT_ADMIN_PORTS = (22, 23, 135, 139, 445, 3389, 5985, 5986, 5900)
+HUNT_RISKY_OUT = {4444: "common backdoor/listener port", 5555: "Android debug / backdoor port",
+                  6667: "IRC (old botnet control channel)", 6697: "IRC over TLS", 1337: "'leet' backdoor port",
+                  31337: "classic backdoor port", 9001: "Tor relay", 9030: "Tor directory", 9050: "Tor client",
+                  9150: "Tor Browser", 23: "Telnet to the internet", 3389: "Remote Desktop to the internet",
+                  445: "Windows file sharing (SMB) to the internet", 135: "Windows RPC to the internet",
+                  1433: "SQL Server to the internet", 3306: "MySQL to the internet"}
+HUNT_PLAINTEXT = {21: "FTP", 23: "Telnet", 110: "POP3", 143: "IMAP", 389: "LDAP", 1883: "MQTT", 5900: "VNC",
+                  80: "HTTP"}
+HUNT_QUIET_PORTS = {53, 67, 68, 123, 137, 138, 1900, 5353, 5355}       # chatty by design - no beacon claims
+_FLOW_SCHEMA = """
+CREATE TABLE IF NOT EXISTS flows (hour TEXT, src TEXT, dst TEXT, dport INTEGER, proto TEXT, packets INTEGER,
+    bytes INTEGER, first REAL, last REAL, source TEXT, process TEXT,
+    PRIMARY KEY (hour, src, dst, dport, proto));
+CREATE TABLE IF NOT EXISTS events (ts INTEGER, src TEXT, dst TEXT, dport INTEGER, proto TEXT,
+    PRIMARY KEY (ts, src, dst, dport, proto));
+CREATE TABLE IF NOT EXISTS dns (hour TEXT, client TEXT, server TEXT, name TEXT, count INTEGER,
+    PRIMARY KEY (hour, client, server, name));
+CREATE INDEX IF NOT EXISTS flows_hour ON flows(hour);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+"""
+
+
+def _ip_private(v):
+    try:
+        a = ipaddress.ip_address(str(v).split("%")[0])
+        return a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified
+    except ValueError:
+        return False
+
+
+def _ip_ok(v):
+    try:
+        ipaddress.ip_address(str(v).split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+class FlowStore:
+    """The flow history. Metadata only - no packet contents are ever stored."""
+
+    def __init__(self, path=None):
+        self.path = path or FLOW_DB
+        self.conn = sqlite3.connect(self.path, timeout=5.0)
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError:
+            pass
+        fresh = not self.conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        if fresh:
+            self.conn.executescript(_FLOW_SCHEMA)
+            self.conn.execute(f"PRAGMA user_version = {max(FLOW_MIGRATIONS)}")
+        else:
+            r = db_migrate(self.conn, self.path, FLOW_MIGRATIONS, "flow history")      # backs up first
+            if r["error"]:
+                raise sqlite3.OperationalError(r["error"])
+            self.conn.executescript(_FLOW_SCHEMA)
+        if OS != "Windows":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+
+    def close(self):
+        self.conn.close()
+
+    @staticmethod
+    def _hour(ts):
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%dT%H")
+
+    def add(self, src, dst, dport, proto, ts, nbytes=0, packets=1, source="capture", process=""):
+        h = self._hour(ts)
+        self.conn.execute(
+            "INSERT INTO flows VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour,src,dst,dport,proto) DO UPDATE SET "
+            "packets=packets+excluded.packets, bytes=bytes+excluded.bytes, first=min(first,excluded.first), "
+            "last=max(last,excluded.last), process=CASE WHEN excluded.process!='' THEN excluded.process ELSE process END",
+            (h, src, dst, int(dport or 0), proto, int(packets), int(nbytes or 0), ts, ts, source, process or ""))
+        self.conn.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?)", (int(ts), src, dst, int(dport or 0), proto))
+
+    def add_dns(self, client, server, name, ts):
+        self.conn.execute(
+            "INSERT INTO dns VALUES (?,?,?,?,1) ON CONFLICT(hour,client,server,name) DO UPDATE SET count=count+1",
+            (self._hour(ts), client, server, name.lower()[:253]))
+
+    def commit(self):
+        self.conn.commit()
+
+    def prune(self, now=None):
+        now = now or time.time()
+        cut_h = self._hour(now - FLOW_KEEP_DAYS * 86400)
+        self.conn.execute("DELETE FROM flows WHERE hour < ?", (cut_h,))
+        self.conn.execute("DELETE FROM dns WHERE hour < ?", (cut_h,))
+        self.conn.execute("DELETE FROM events WHERE ts < ?", (int(now - FLOW_EVENT_KEEP_H * 3600),))
+        self.conn.commit()
+
+    def flows(self, since_ts):
+        cur = self.conn.execute("SELECT hour, src, dst, dport, proto, packets, bytes, first, last, source, process "
+                                "FROM flows WHERE last >= ?", (since_ts,))
+        keys = ("hour", "src", "dst", "dport", "proto", "packets", "bytes", "first", "last", "source", "process")
+        return [dict(zip(keys, r)) for r in cur.fetchall()]
+
+    def events(self, since_ts):
+        return self.conn.execute("SELECT ts, src, dst, dport, proto FROM events WHERE ts >= ? ORDER BY ts",
+                                 (int(since_ts),)).fetchall()
+
+    def dns(self, since_ts):
+        return self.conn.execute("SELECT hour, client, server, name, count FROM dns WHERE hour >= ?",
+                                 (self._hour(since_ts),)).fetchall()
+
+    def stats(self):
+        f = self.conn.execute("SELECT count(*), min(first), max(last) FROM flows").fetchone()
+        return {"flows": f[0] or 0, "since": f[1], "until": f[2],
+                "events": self.conn.execute("SELECT count(*) FROM events").fetchone()[0]}
+
+
+def _flow_direction(src, sport, dst, dport):
+    """Normalise a packet to (client, server, service_port): the side using the well-known / lower port
+    is the server. Keeps one row per conversation instead of two."""
+    sp, dp = int(sport or 0), int(dport or 0)
+    if dp and (dp < 1024 or dp in HUNT_RISKY_OUT or dp <= sp or not sp):
+        return src, dst, dp
+    if sp and (sp < 1024 or sp in HUNT_RISKY_OUT or sp < dp):
+        return dst, src, sp
+    return src, dst, dp
+
+
+def flows_from_capture(records, store, scope=None, local_networks=()):
+    """Fold dissected capture records (metadata) into the store. Records where neither end is inside the
+    authorized scope are dropped. Returns (kept, dropped)."""
+    kept = dropped = 0
+    for r in records or []:
+        s, d = r.get("src", ""), r.get("dst", "")
+        if r.get("proto") not in ("TCP", "UDP") or not (_ip_ok(s) and _ip_ok(d)):
+            continue
+        if scope is not None and not (scope.in_scope(s, local_networks) or scope.in_scope(d, local_networks)):
+            dropped += 1
+            continue
+        c, srv, port = _flow_direction(s, r.get("sport"), d, r.get("dport"))
+        ts = float(r.get("ts") or time.time())
+        store.add(c, srv, port, r["proto"], ts, r.get("length", 0))
+        info = r.get("info", "")
+        if port == 53 and info.startswith("DNS") and "  " in info:
+            store.add_dns(c, srv, info.split("  ", 1)[1].strip(), ts)
+        kept += 1
+    store.commit()
+    return kept, dropped
+
+
+# ---------------------------------------------------------------- this PC's connection table
+def parse_netstat_ano(text, procs=None):
+    """Windows `netstat -ano` -> [{proto, laddr, lport, raddr, rport, state, pid, process}]."""
+    out = []
+    for ln in text.splitlines():
+        p = ln.split()
+        if len(p) < 4 or p[0] not in ("TCP", "UDP"):
+            continue
+        if p[0] == "TCP" and len(p) >= 5:
+            la, ra, st, pid = p[1], p[2], p[3], p[4]
+        else:
+            la, ra, st, pid = p[1], p[2], "", p[-1]
+        lh, _, lp = la.rpartition(":")
+        rh, _, rp = ra.rpartition(":")
+        if not rp.isdigit() or rh in ("*", "0.0.0.0", "[::]") or rp == "0":
+            continue
+        out.append({"proto": p[0], "laddr": lh.strip("[]"), "lport": int(lp) if lp.isdigit() else 0,
+                    "raddr": rh.strip("[]"), "rport": int(rp), "state": st, "pid": pid,
+                    "process": (procs or {}).get(pid, "")})
+    return out
+
+
+def parse_ss(text):
+    """Linux `ss -tunpH` -> same shape. Program names appear for this user's own processes (all with root)."""
+    out = []
+    for ln in text.splitlines():
+        p = ln.split()
+        if len(p) < 6 or p[0] not in ("tcp", "udp"):
+            continue
+        lh, _, lp = p[4].rpartition(":")
+        rh, _, rp = p[5].rpartition(":")
+        if not rp.isdigit() or rh in ("*", "0.0.0.0", "[::]") or rp == "0":
+            continue
+        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', ln)
+        out.append({"proto": p[0].upper(), "laddr": lh.strip("[]").split("%")[0], "lport": int(lp) if lp.isdigit() else 0,
+                    "raddr": rh.strip("[]").split("%")[0], "rport": int(rp), "state": p[1],
+                    "pid": m.group(2) if m else "", "process": m.group(1) if m else ""})
+    return out
+
+
+def parse_lsof(text):
+    """macOS `lsof -nP -iTCP -iUDP` -> same shape (this user's processes; all with sudo)."""
+    out = []
+    for ln in text.splitlines()[1:]:
+        m = re.match(r"(\S+)\s+(\d+)\s+\S+.*?\s(TCP|UDP)\s+(\S+?):(\d+)->(\S+?):(\d+)(?:\s+\((\w+)\))?", ln)
+        if not m:
+            continue
+        out.append({"proto": m.group(3), "laddr": m.group(4).strip("[]"), "lport": int(m.group(5)),
+                    "raddr": m.group(6).strip("[]"), "rport": int(m.group(7)), "state": m.group(8) or "",
+                    "pid": m.group(2), "process": m.group(1).replace("\\x20", " ")})
+    return out
+
+
+def connection_table():
+    """This PC's current connections with the program behind each (no admin needed for your own)."""
+    if OS == "Windows":
+        procs = {}
+        for ln in run(["tasklist", "/fo", "csv", "/nh"], timeout=20).splitlines():
+            f = [x.strip('"') for x in ln.split('","')]
+            if len(f) >= 2:
+                procs[f[1]] = f[0].strip('"')
+        return parse_netstat_ano(run(["netstat", "-ano"], timeout=20), procs)
+    if OS == "Darwin":
+        return parse_lsof(run(["lsof", "-nP", "-iTCP", "-iUDP"], timeout=20))
+    return parse_ss(run(["ss", "-tunpH"], timeout=20))
+
+
+def flows_from_connections(conns, store, ts=None):
+    """One connection-table sample into the store (each established connection counts as one event)."""
+    ts = ts or time.time()
+    n = 0
+    for c in conns or []:
+        if c.get("state") and c["state"].upper() not in ("ESTABLISHED", "ESTAB", "SYN_SENT", "SYN-SENT", ""):
+            continue
+        if not (_ip_ok(c["laddr"]) and _ip_ok(c["raddr"])) or c["raddr"] in ("127.0.0.1", "::1"):
+            continue
+        cl, srv, port = _flow_direction(c["laddr"], c["lport"], c["raddr"], c["rport"])
+        store.add(cl, srv, port, c["proto"], ts, 0, 1, source="this-pc", process=c.get("process", ""))
+        n += 1
+    store.commit()
+    return n
+
+
+# ---------------------------------------------------------------- the hunts
+def _entropy(s):
+    if not s:
+        return 0.0
+    freq = collections.Counter(s)
+    return -sum(c / len(s) * math.log2(c / len(s)) for c in freq.values())
+
+
+def hunt_beacons(events, allow=(), min_events=8, min_span=600, max_cv=0.15):
+    """Connections from one inside host to one OUTSIDE address at very regular intervals - the timing of
+    malware checking in with its controller, and also of updaters and telemetry (hence 'suspected')."""
+    groups = collections.defaultdict(list)
+    for ts, src, dst, dport, proto in events:
+        if _ip_private(dst) or not _ip_private(src) or dport in HUNT_QUIET_PORTS or dst in allow:
+            continue
+        groups[(src, dst, dport, proto)].append(ts)
+    out = []
+    for (src, dst, dport, proto), ts in groups.items():
+        ts = sorted(set(ts))
+        if len(ts) < min_events or ts[-1] - ts[0] < min_span:
+            continue
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        mean = sum(gaps) / len(gaps)
+        sd = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5
+        cv = sd / mean if mean else 9
+        if cv <= max_cv and 10 <= mean <= 3600:
+            out.append(Finding("hunt", f"Regular check-ins to {dst}:{dport} about every {mean:.0f} s", src, "medium",
+                               60 if cv > 0.05 else 68,
+                               description="Very even timing between connections is how malware calls home - and also "
+                                           "how update checkers, sync clients and telemetry behave.",
+                               evidence=[f"{len(ts)} connections over {(ts[-1] - ts[0]) / 60:.0f} min, interval "
+                                         f"{mean:.0f} s +/- {sd:.1f} s ({proto})"], source="hunt:beacon",
+                               remediation="Find the program on this device that talks to that address (THREAT HUNTING "
+                                           "shows it for this PC). If it's known software, APPROVE the destination."))
+    return out
+
+
+def hunt_fanout(flows, my_ips=(), allow=(), min_targets=10):
+    """One inside device reaching admin ports on many other inside devices in one hour - how a worm or an
+    attacker moves sideways, and also how an IT management tool behaves (so: suspected)."""
+    per = collections.defaultdict(set)
+    for f in flows:
+        if f["src"] in my_ips or f["src"] in allow or f["dport"] not in HUNT_ADMIN_PORTS:
+            continue
+        if _ip_private(f["src"]) and _ip_private(f["dst"]):
+            per[(f["hour"], f["src"])].add((f["dst"], f["dport"]))
+    out, seen = [], set()
+    for (hour, src), tg in per.items():
+        hosts = {d for d, _ in tg}
+        if len(hosts) >= min_targets and src not in seen:
+            seen.add(src)
+            ports = sorted({p for _, p in tg})
+            out.append(Finding("hunt", "Reached admin ports on many devices at once", src, "high", 62,
+                               description="One device contacting remote-admin ports (SMB, RDP, SSH, WinRM...) on many "
+                                           "others in the same hour is how attacks spread inside a network - or how an "
+                                           "IT tool / scanner works.",
+                               evidence=[f"{hour.replace('T', ' ')}:00 - {len(hosts)} devices, ports "
+                                         f"{', '.join(map(str, ports))}"], source="hunt:lateral",
+                               remediation="Ask who runs this device. If it's a management server or scanner, APPROVE it."))
+    return out
+
+
+def hunt_portscan(flows, my_ips=(), allow=(), min_ports=20):
+    per = collections.defaultdict(set)
+    for f in flows:
+        if f["src"] not in my_ips and f["src"] not in allow:
+            per[(f["hour"], f["src"], f["dst"])].add(f["dport"])
+    out, seen = [], set()
+    for (hour, src, dst), ports in per.items():
+        if len(ports) >= min_ports and (src, dst) not in seen:
+            seen.add((src, dst))
+            out.append(Finding("hunt", f"Port scan of {dst}", src, "medium", 75,
+                               description="One device tried many different ports on another within an hour.",
+                               evidence=[f"{hour.replace('T', ' ')}:00 - {len(ports)} ports on {dst}"],
+                               source="hunt:scan", remediation="Find out whether a scanner or IT tool runs there; if "
+                                                               "not, investigate the device."))
+    return out
+
+
+def hunt_risky_outbound(flows, allow=()):
+    out, seen = [], set()
+    for f in flows:
+        if _ip_private(f["dst"]) or not _ip_private(f["src"]) or f["dport"] not in HUNT_RISKY_OUT or f["dst"] in allow:
+            continue
+        k = (f["src"], f["dst"], f["dport"])
+        if k in seen:
+            continue
+        seen.add(k)
+        p = f["dport"]
+        sev = "high" if p in (4444, 1337, 31337, 6667, 6697, 445, 135) else "medium"
+        out.append(Finding("hunt", f"Connection to the internet on port {p} ({HUNT_RISKY_OUT[p]})", f["src"], sev, 90,
+                           description="This connection really happened (seen in the traffic). The port is one that "
+                                       "normal office traffic rarely uses towards the internet.",
+                           evidence=[f"{f['src']} -> {f['dst']}:{p} {f['proto']}, {f['packets']} packet(s)"
+                                     + (f", program {f['process']}" if f.get("process") else "")],
+                           source="hunt:outbound", remediation="Check which program did this; block the port outbound at "
+                                                               "the firewall if nothing legitimate needs it."))
+    return out
+
+
+def hunt_plaintext(flows):
+    per = collections.defaultdict(set)
+    for f in flows:
+        if f["dport"] in HUNT_PLAINTEXT and f["dport"] != 80:
+            per[f["dport"]].add((f["src"], f["dst"]))
+    out = []
+    for p, pairs in per.items():
+        out.append(Finding("hunt", f"{HUNT_PLAINTEXT[p]} in use (logins travel unencrypted)", sorted(pairs)[0][1],
+                           "medium" if p in (21, 23, 5900) else "low", 92,
+                           description=f"{HUNT_PLAINTEXT[p]} sends passwords readable by anyone on the path.",
+                           evidence=[f"{a} -> {b}:{p}" for a, b in sorted(pairs)[:6]], source="hunt:plaintext",
+                           remediation="Use the encrypted version (SFTP/FTPS, SSH, POP3S/IMAPS, LDAPS, MQTT over TLS)."))
+    return out
+
+
+def hunt_dns(dns_rows, approved_resolvers=(), min_odd=5):
+    """DNS tunnelling (many long, random-looking names under one domain) and clients that skip your DNS
+    server by querying public resolvers directly."""
+    out = []
+    odd = collections.defaultdict(list)
+    bypass = collections.defaultdict(set)
+    for hour, client, server, name, count in dns_rows:
+        labels = name.split(".")
+        if len(labels) >= 3:
+            sub = ".".join(labels[:-2])
+            if len(sub) >= 40 or (len(labels[0]) >= 25 and _entropy(labels[0]) >= 3.8):
+                odd[(client, ".".join(labels[-2:]))].append(name)
+        if approved_resolvers and server not in approved_resolvers and not _ip_private(server):
+            bypass[client].add(server)
+    for (client, base), names in odd.items():
+        if len(names) >= min_odd:
+            out.append(Finding("hunt", f"Possible DNS tunnelling via {base}", client, "high", 55,
+                               description="Many long, random-looking names under one domain is how data is smuggled "
+                                           "out inside DNS - and also how some CDNs and security products look up "
+                                           "things. Look at what software uses this domain.",
+                               evidence=[f"{len(names)} such lookups, e.g. {names[0][:90]}"], source="hunt:dns",
+                               remediation="Find the program; block the domain at your DNS server if it's unknown."))
+    for client, servers in bypass.items():
+        out.append(Finding("hunt", "Skips your DNS server (queries public resolvers directly)", client, "low", 85,
+                           description="Your DNS server's filtering and logging don't see these lookups.",
+                           evidence=[", ".join(sorted(servers))], source="hunt:dns",
+                           remediation="Block outbound port 53 except from your DNS server, or allow it on purpose."))
+    return out
+
+
+def hunt_volume(flows, history_flows, factor=5.0, floor_mb=50):
+    """An hour in which a device sent much more to the internet than it normally does."""
+    def per_hour(fl):
+        d = collections.defaultdict(int)
+        for f in fl:
+            if _ip_private(f["src"]) and not _ip_private(f["dst"]):
+                d[(f["src"], f["hour"])] += f["bytes"] or 0
+        return d
+    now, hist = per_hour(flows), per_hour(history_flows)
+    base = collections.defaultdict(list)
+    for (src, hour), b in hist.items():
+        base[src].append(b)
+    out, seen = [], set()
+    for (src, hour), b in sorted(now.items(), key=lambda t: -t[1]):
+        if src in seen:
+            continue
+        typ = sorted(base.get(src, []))
+        med = typ[len(typ) // 2] if typ else 0
+        if b >= floor_mb * 1e6 and (len(typ) >= 12 and b >= factor * max(med, 1)):
+            seen.add(src)
+            out.append(Finding("hunt", "Unusually large upload to the internet", src, "medium", 60,
+                               description="Far more data left this device in one hour than it normally sends - a "
+                                           "backup or a big upload, or data being taken out.",
+                               evidence=[f"{hour.replace('T', ' ')}:00 - {b / 1e6:.0f} MB out (normally ~{med / 1e6:.1f} MB/h "
+                                         f"over {len(typ)} h)"], source="hunt:volume",
+                               remediation="Check what was uploaded and where to."))
+    return out
+
+
+def hunt_config_load():
+    c = _load_json(os.path.join(os.path.expanduser("~"), ".netscout_hunt.json"), {}) or {}
+    c.setdefault("allow_dst", [])
+    c.setdefault("allow_src", [])
+    return c
+
+
+def hunt_config_save(c):
+    durable_write_json(os.path.join(os.path.expanduser("~"), ".netscout_hunt.json"), c, private=True)
+
+
+def threat_hunt(store, my_ips=(), manager=None, hours=24, approved_resolvers=(), cfg=None, now=None):
+    """Run every hunt over the last `hours` of history. Returns {"findings": [...], "new": n, "window": ...}."""
+    now = now or time.time()
+    cfg = cfg or hunt_config_load()
+    since = now - hours * 3600
+    flows = store.flows(since)
+    hist = store.flows(now - 30 * 86400)
+    allow_d, allow_s = set(cfg["allow_dst"]), set(cfg["allow_src"])
+    f = (hunt_beacons(store.events(since), allow_d) + hunt_fanout(flows, my_ips, allow_s)
+         + hunt_portscan(flows, my_ips, allow_s) + hunt_risky_outbound(flows, allow_d) + hunt_plaintext(flows)
+         + hunt_dns(store.dns(since), approved_resolvers) + hunt_volume(flows, [x for x in hist if x["last"] < since]))
+    n = manager.ingest_many(f) if manager is not None else 0
+    posture_mark("hunt")
+    return {"findings": f, "new": n, "flows": len(flows)}
+
+
+def flow_history(store, days=7, host=None, now=None):
+    """Historical views for the UI: top talkers, top outside destinations, destinations first seen in the
+    last 24 h, and (with host=) one device's hourly history."""
+    now = now or time.time()
+    fl = store.flows(now - days * 86400)
+    talk = collections.Counter()
+    dests = collections.defaultdict(lambda: [0, set(), ""])
+    for f in fl:
+        talk[f["src"]] += f["bytes"] or f["packets"]
+        if not _ip_private(f["dst"]):
+            d = dests[f["dst"]]
+            d[0] += f["packets"]
+            d[1].add(f["src"])
+            d[2] = d[2] or f.get("process") or ""
+    first = {}
+    for f in store.flows(now - FLOW_KEEP_DAYS * 86400):
+        if not _ip_private(f["dst"]):
+            first[f["dst"]] = min(first.get(f["dst"], f["first"]), f["first"])
+    new = sorted((d for d, t in first.items() if t >= now - 86400), key=lambda d: -dests[d][0] if d in dests else 0)
+    out = {"talkers": talk.most_common(10),
+           "destinations": sorted(((d, v[0], sorted(v[1]), v[2]) for d, v in dests.items()), key=lambda t: -t[1])[:15],
+           "new_destinations": [(d, dests[d][0] if d in dests else 0, sorted(dests[d][1]) if d in dests else [])
+                                for d in new[:15]]}
+    if host:
+        hrs = collections.defaultdict(lambda: [0, 0, set()])
+        for f in fl:
+            if host in (f["src"], f["dst"]):
+                h = hrs[f["hour"]]
+                h[0] += f["packets"]
+                h[1] += f["bytes"] or 0
+                h[2].add(f["dst"] if f["src"] == host else f["src"])
+        out["host"] = [(h, v[0], v[1], len(v[2])) for h, v in sorted(hrs.items())]
+    return out
+
+
+# =====================================================================================================
+# NetScout 2.0 — SECURITY POSTURE & COMPLIANCE (Phase 7)
+# One explainable 0-100 posture score over nine domains, shown TOGETHER WITH but SEPARATE FROM how much was
+# actually assessed (coverage) and how much to trust it (confidence). The model, in full:
+#   domain score = 100 - sum(deductions), floored at 0, where
+#     open finding   : SEVERITY points x CONFIDENCE factor
+#                      critical 30 / high 15 / medium 6 / low 2 / info 0  x  confirmed 1.0 / suspected 0.6 /
+#                      unverified 0.3  (a guess costs less than a fact)
+#     failed check   : the check's own points (e.g. credential store in plain text: 15)
+#     attestation NO : the control's points (backups 25, restore tested 15, ...)
+#   overall score  = weighted mean of the domains that were ASSESSED (coverage > 0); weights below sum to 100.
+#                    Unassessed domains are left out of the score - never counted as perfect - and show up
+#                    as a coverage gap instead. Below 20 % overall coverage there is NO overall score at all
+#                    (one small check must not read as "100/100").
+#   coverage       = assessment sources for the domain that ran within 14 days (or attestations still valid),
+#                    divided by all sources for the domain.
+#   confidence     = high (coverage >= 80 % and evidence <= 7 days old), medium (coverage >= 50 %), low, or
+#                    "not assessed".
+# The compliance view maps the same evidence to CIS Controls v8 (Implementation Group 1) safeguards. It is a
+# self-assessment aid, not a certification or an audit.
+# =====================================================================================================
+
+POSTURE_STATE_FILE = os.path.join(os.path.expanduser("~"), ".netscout_posture.json")
+POSTURE_SEV_POINTS = {"critical": 30, "high": 15, "medium": 6, "low": 2, "info": 0}
+POSTURE_FRESH_DAYS = 14
+POSTURE_DOMAINS = [   # key, name, weight, evidence sources
+    ("network", "Network infrastructure", 15, ("secops", "netsec", "dhcp", "dns")),
+    ("servers", "Server & service exposure", 15, ("secops", "cve")),
+    ("devices", "Device security", 10, ("secops", "guardian", "hunt")),
+    ("wifi", "Wi-Fi configuration", 10, ("wifi",)),
+    ("firewall", "Firewall configuration", 10, ("firewall",)),
+    ("vulns", "Vulnerability exposure", 15, ("cve",)),
+    ("credentials", "Credential protection", 10, ("secops", "credstore")),
+    ("monitoring", "Monitoring coverage", 8, ("guardian", "hunt", "auditlog")),
+    ("backup", "Backup & recovery readiness", 7, ("att:backup", "att:offsite", "att:restore")),
+]
+_CAT_DOMAIN = {"network": "network", "segmentation": "network", "snmp": "network", "dns": "network",
+               "change": "devices", "asset": "devices", "hunt": "devices", "exposure": "servers",
+               "service": "servers", "vulnerability": "vulns", "credentials": "credentials", "credential": "credentials",
+               "wireless": "wifi", "firewall": "firewall"}
+POSTURE_ATTESTATIONS = [   # key, question, domain, points if NO, valid days
+    ("backup", "Are important data and servers backed up automatically?", "backup", 25, 365),
+    ("offsite", "Is at least one backup copy kept offline or off-site (safe from ransomware)?", "backup", 20, 365),
+    ("restore", "Was restoring from backup actually tested in the last 90 days?", "backup", 15, 90),
+    ("mfa", "Do remote access and e-mail require multi-factor authentication?", "credentials", 15, 365),
+    ("unique_pw", "Does every admin account have its own, unique password (no shared defaults)?", "credentials", 10, 365),
+    ("antimalware", "Is anti-malware protection running and updated on all computers?", "devices", 10, 365),
+    ("patching", "Are operating system and application updates installed automatically?", "vulns", 10, 365),
+    ("ir_owner", "Is a named person responsible for handling security incidents?", "monitoring", 5, 365),
+    ("awareness", "Did staff get security-awareness training in the last year?", "devices", 5, 365),
+]
+
+
+def posture_state_load():
+    s = _load_json(POSTURE_STATE_FILE, {}) or {}
+    s.setdefault("marks", {})
+    s.setdefault("attest", {})
+    s.setdefault("history", [])
+    return s
+
+
+def posture_mark(source, when=None):
+    """Record that an assessment source ran (for coverage). Called by the assessments themselves."""
+    try:
+        s = posture_state_load()
+        s["marks"][source] = (when or datetime.datetime.now()).isoformat(timespec="seconds")
+        durable_write_json(POSTURE_STATE_FILE, s, private=True)
+    except OSError:
+        pass
+
+
+def posture_attest(key, answer, note="", who=None):
+    """Record an attestation for a control NetScout can't observe (backups, MFA, training...). answer is
+    'yes', 'no' or 'na'. Kept with who and when; it expires after the control's validity period."""
+    keys = {a[0] for a in POSTURE_ATTESTATIONS}
+    if key not in keys or answer not in ("yes", "no", "na"):
+        return False, "unknown control or answer"
+    s = posture_state_load()
+    s["attest"][key] = {"answer": answer, "note": str(note)[:200], "who": who or _audit_actor(),
+                        "when": datetime.datetime.now().isoformat(timespec="seconds")}
+    durable_write_json(POSTURE_STATE_FILE, s, private=True)
+    audit_log("posture attestation", target=key, method="posture", command=answer, detail=str(note)[:200])
+    return True, f"Recorded: {key} = {answer}"
+
+
+def _age_days(iso, now):
+    try:
+        return (now - datetime.datetime.fromisoformat(iso)).total_seconds() / 86400
+    except (TypeError, ValueError):
+        return None
+
+
+def posture_context(manager, now=None):
+    """Everything the posture model reads, gathered once (so the model itself stays a pure function)."""
+    now = now or datetime.datetime.now()
+    st = posture_state_load()
+    ok_cred, cred_msg = credentials_secure()
+    try:
+        audit_ok, audit_msg, sealed, _legacy = audit_verify(5000)
+    except Exception as e:          # never let a damaged log break the posture view
+        audit_ok, audit_msg, sealed = False, f"could not verify ({e})", 0
+    gs = GuardianState()
+    snaps = list_snapshots()
+    try:
+        inv = inventory_list()
+    except Exception:
+        inv = []
+    return {"now": now, "findings": manager.query(status="open") if manager is not None else [],
+            "marks": dict(st["marks"]), "attest": dict(st["attest"]),
+            "cred_ok": ok_cred, "cred_msg": cred_msg, "audit_ok": audit_ok, "audit_msg": audit_msg,
+            "audit_sealed": sealed, "guardian_health": guardian_health(gs, guardian_config_load(), running=False, now=now)
+            if gs.health.get("passes") else [], "guardian_passes": len(gs.health.get("passes") or []),
+            "baseline": bool((guardian_baseline_load() or {}).get("devices")), "snapshots": len(snaps),
+            "inventory": len(inv), "last_scan": snaps[0]["stamp"] if snaps else "",
+            "zones": len(netsec_config_load().get("zones") or [])}
+
+
+def posture_assess(ctx):
+    """The posture model (see the header for the exact rules). Pure: everything comes from ctx."""
+    now = ctx["now"]
+    marks, attest = dict(ctx["marks"]), ctx["attest"]
+    marks["credstore"] = now.isoformat(timespec="seconds")            # checked live, every time
+    if ctx.get("audit_sealed"):
+        marks["auditlog"] = now.isoformat(timespec="seconds")
+    ded = {k: [] for k, *_ in POSTURE_DOMAINS}
+    for f in ctx["findings"]:
+        dom = _CAT_DOMAIN.get(f.get("category"), "servers")
+        if f.get("category") == "rogue":
+            dom = "wifi" if f.get("source") == "wifi" else "network"
+        if f.get("category") == "change" and any(k in f.get("title", "").lower() for k in ("router", "dns", "dhcp")):
+            dom = "network"
+        tier = confidence_tier(f.get("confidence", 50))
+        pts = POSTURE_SEV_POINTS.get(f.get("severity"), 0) * {"confirmed": 1.0, "suspected": 0.6,
+                                                               "unverified": 0.3}.get(tier, 0.1)
+        if pts:
+            ded[dom].append((round(pts, 1), f"{f.get('severity', '').upper()} ({tier}) {f.get('asset', '')}: "
+                                             f"{f.get('title', '')}"))
+    if not ctx["cred_ok"]:
+        ded["credentials"].append((15, "NetScout's own saved passwords are not protected by the OS: " + ctx["cred_msg"]))
+    if ctx.get("audit_sealed") and not ctx["audit_ok"]:
+        ded["monitoring"].append((20, "The action log failed its integrity check: " + ctx["audit_msg"]))
+    for ok, text in ctx.get("guardian_health") or []:
+        if not ok and "learning" not in text:
+            ded["monitoring"].append((5, "Guardian: " + text))
+    if not ctx.get("baseline"):
+        ded["devices"].append((3, "No approved device baseline - unknown devices can't be told apart from known ones"))
+    for key, q, dom, pts, valid in POSTURE_ATTESTATIONS:
+        a = attest.get(key)
+        age = _age_days(a["when"], now) if a else None
+        if a and age is not None and age <= valid:
+            marks["att:" + key] = a["when"]
+            if a["answer"] == "no":
+                ded[dom].append((pts, f"Answered NO: {q}"))
+    domains, wsum, ssum = [], 0, 0.0
+    for key, name, weight, sources in POSTURE_DOMAINS:
+        ages = [_age_days(marks.get(s), now) for s in sources]
+        fresh = [a for a in ages if a is not None and a <= POSTURE_FRESH_DAYS]
+        cov = len(fresh) / len(sources)
+        if key == "backup":                       # backup readiness = its attestations
+            cov = sum(1 for s in sources if s in marks) / len(sources)
+        total = min(100.0, sum(p for p, _ in ded[key]))
+        score = round(100 - total) if cov > 0 else None
+        youngest = min(fresh) if fresh else None
+        conf = ("not assessed" if cov == 0 else "high" if cov >= 0.8 and youngest is not None and youngest <= 7
+                else "medium" if cov >= 0.5 else "low")
+        domains.append({"key": key, "name": name, "weight": weight, "score": score, "coverage": round(cov, 2),
+                        "confidence": conf, "deductions": sorted(ded[key], key=lambda d: -d[0]),
+                        "missing": [s for s, a in zip(sources, ages) if a is None or a > POSTURE_FRESH_DAYS]
+                        if key != "backup" else [s for s in sources if s not in marks]})
+        if score is not None:
+            wsum += weight
+            ssum += weight * score
+    cov_all = round(sum(d["weight"] * d["coverage"] for d in domains) / 100, 2)
+    overall = round(ssum / wsum) if wsum and cov_all >= 0.2 else None
+    assessed = [d for d in domains if d["score"] is not None]
+    conf_all = ("not assessed" if not assessed or overall is None else "high" if cov_all >= 0.8 and all(d["confidence"] == "high" for d in assessed)
+                else "medium" if cov_all >= 0.5 else "low")
+    grade = ("-" if overall is None else "A" if overall >= 90 else "B" if overall >= 80 else "C" if overall >= 70
+             else "D" if overall >= 60 else "F")
+    return {"score": overall, "grade": grade, "coverage": cov_all, "confidence": conf_all, "domains": domains,
+            "assessed": len(assessed), "when": now.isoformat(timespec="seconds")}
+
+
+def _ctl_findings(ctx, pred):
+    return [f for f in ctx["findings"] if pred(f)]
+
+
+def _ctl(status, evidence):
+    return status, evidence
+
+
+# CIS Controls v8, Implementation Group 1 - the safeguards NetScout can give evidence for.
+COMPLIANCE_CONTROLS = [
+    ("1.1", "Establish and maintain a detailed enterprise asset inventory",
+     lambda c: _ctl("pass", f"{c['inventory']} device(s) in the asset inventory") if c["inventory"] and c["snapshots"]
+     else _ctl("fail", "no asset inventory yet - run a DEVICE SCAN")),
+    ("1.2", "Address unauthorized assets",
+     lambda c: (_ctl("not_assessed", "no approved baseline (Guardian > approve baseline)") if not c["baseline"] else
+                _ctl("fail", f"{len(x)} unexpected / new device(s) open") if (x := _ctl_findings(
+                    c, lambda f: f.get("category") in ("asset",) or "never seen" in f.get("title", "").lower()))
+                else _ctl("pass", "baseline approved, no open unexpected devices"))),
+    ("4.4", "Implement and manage a firewall on servers",
+     lambda c: _ctl("not_assessed", "firewall policy not reviewed in 14 days") if "firewall" not in c["marks"] else
+     (_ctl("fail", f"{len(x)} high firewall finding(s)") if (x := _ctl_findings(
+         c, lambda f: f.get("category") == "firewall" and f.get("severity") in ("critical", "high")))
+      else _ctl("pass", "firewall policy reviewed, no high findings"))),
+    ("4.7", "Manage default accounts on enterprise assets and software",
+     lambda c: _ctl("fail", f"{len(x)} device(s) may still have default passwords") if (x := _ctl_findings(
+         c, lambda f: "default password" in f.get("title", "").lower())) else
+     (_ctl("pass", "no default-password findings open") if "secops" in c["marks"] else
+      _ctl("not_assessed", "run SECURITY OVERVIEW"))),
+    ("7.1", "Establish and maintain a vulnerability management process",
+     lambda c: _ctl("pass", "CVE checks run (NVD + CISA KEV) and verdicts recorded") if "cve" in c["marks"] else
+     _ctl("not_assessed", "CVE intelligence has not run")),
+    ("7.3/7.4", "Perform automated operating-system / application patch management",
+     lambda c: _ctl("fail", f"{len(x)} actively exploited (KEV) CVE(s) still open") if (x := _ctl_findings(
+         c, lambda f: "kev" in str(f.get("source", "")))) else
+     (_ctl("partial", "no KEV CVEs open; automatic updating is attested only") if "cve" in c["marks"] else
+      _ctl("not_assessed", "CVE intelligence has not run"))),
+    ("8.2", "Collect audit logs",
+     lambda c: _ctl("pass", f"tamper-evident action log, {c['audit_sealed']} sealed record(s), integrity OK")
+     if c["audit_sealed"] and c["audit_ok"] else
+     _ctl("fail", c["audit_msg"]) if c["audit_sealed"] else _ctl("not_assessed", "no actions logged yet")),
+    ("12.1", "Ensure network infrastructure is up to date",
+     lambda c: _ctl("fail", f"{len(x)} vulnerable network device(s)") if (x := _ctl_findings(
+         c, lambda f: f.get("category") == "vulnerability" and any(k in f.get("title", "").lower()
+                                                                    for k in ("router", "switch", "dropbear", "lighttpd"))))
+     else (_ctl("pass", "no vulnerable network-device software found") if "cve" in c["marks"] else
+           _ctl("not_assessed", "CVE intelligence has not run"))),
+    ("12.2", "Establish and maintain a secure network architecture",
+     lambda c: _ctl("fail", f"{len(x)} segmentation gap(s)") if (x := _ctl_findings(
+         c, lambda f: f.get("category") == "segmentation" and f.get("severity") in ("critical", "high", "medium")))
+     else (_ctl("pass", f"{c.get('zones', 0)} zone(s) tested, no gaps") if "netsec" in c["marks"] and c.get("zones")
+           else _ctl("not_assessed", "define ZONES in NETWORK SECURITY, then run it"))),
+    ("13.1", "Centralize security event alerting",
+     lambda c: _ctl("pass", f"Guardian running ({c['guardian_passes']} recent passes), alerts configured")
+     if c["guardian_passes"] and not [1 for ok, t in c["guardian_health"] if not ok and "channel" in t] else
+     _ctl("partial" if c["guardian_passes"] else "not_assessed",
+          "Guardian ran but no alert channel" if c["guardian_passes"] else "BACKGROUND WATCH has not run")),
+    ("3.10", "Encrypt sensitive data in transit",
+     lambda c: _ctl("fail", f"{len(x)} plaintext login protocol(s) seen") if (x := _ctl_findings(
+         c, lambda f: f.get("source") == "hunt:plaintext")) else
+     (_ctl("pass", "no plaintext logins seen in traffic") if "hunt" in c["marks"] else _ctl("not_assessed", "run THREAT HUNTING"))),
+    ("11.1-11.4", "Data recovery: process, automated backups, isolated copy",
+     lambda c: _att(c, ("backup", "offsite", "restore"))),
+    ("6.3-6.5", "Require MFA for remote access and administrative access", lambda c: _att(c, ("mfa",))),
+    ("5.2", "Use unique passwords", lambda c: _att(c, ("unique_pw",))),
+    ("10.1", "Deploy and maintain anti-malware software", lambda c: _att(c, ("antimalware",))),
+    ("14.1", "Establish and maintain a security awareness program", lambda c: _att(c, ("awareness",))),
+    ("17.1", "Designate personnel to manage incident handling", lambda c: _att(c, ("ir_owner",))),
+]
+
+
+def _att(c, keys):
+    valid = {k: v for k, q, d, p, v in [(a[0], a[1], a[2], a[3], a[4]) for a in POSTURE_ATTESTATIONS]}
+    ans = []
+    for k in keys:
+        a = c["attest"].get(k)
+        age = _age_days(a["when"], c["now"]) if a else None
+        ans.append(a["answer"] if a and age is not None and age <= valid[k] else None)
+    if any(x is None for x in ans):
+        return "not_assessed", "attestation needed (ATTEST)" if all(x is None for x in ans) else "partly attested"
+    if all(x in ("yes", "na") for x in ans):
+        return "pass", "attested: yes"
+    return ("fail" if all(x == "no" for x in ans) else "partial"), "attested: " + ", ".join(ans)
+
+
+def compliance_report(ctx):
+    rows = []
+    for cid, title, fn in COMPLIANCE_CONTROLS:
+        try:
+            status, ev = fn(ctx)
+        except Exception as e:      # one broken evaluator must not hide the rest
+            status, ev = "not_assessed", f"could not evaluate ({e})"
+        rows.append({"id": cid, "title": title, "status": status, "evidence": ev})
+    counts = collections.Counter(r["status"] for r in rows)
+    return {"framework": "CIS Controls v8 - Implementation Group 1 (selected safeguards)", "rows": rows,
+            "counts": dict(counts), "note": "Self-assessment aid mapped to CIS Controls v8 - not a certification or audit."}
+
+
+def posture_run(manager, record=True, now=None):
+    """Context + posture + compliance, with the overall score kept in a short history (for the trend)."""
+    ctx = posture_context(manager, now)
+    p = posture_assess(ctx)
+    c = compliance_report(ctx)
+    if record and p["score"] is not None:
+        s = posture_state_load()
+        s["history"] = (s.get("history") or [])[-89:] + [{"when": p["when"], "score": p["score"],
+                                                            "coverage": p["coverage"], "confidence": p["confidence"]}]
+        durable_write_json(POSTURE_STATE_FILE, s, private=True)
+    return p, c
+
+
+def posture_lines(p, c, history=()):
+    """Plain-text report (screen + export)."""
+    L = [f"SECURITY POSTURE   {('-' if p['score'] is None else p['score'])}/100  grade {p['grade']}"
+         + ("   (not enough assessed yet for a fair score - run the tools listed under 'not covered')"
+            if p["score"] is None else ""),
+         f"Coverage {round(p['coverage'] * 100)}%  -  confidence {p['confidence']}  -  "
+         f"{p['assessed']}/{len(p['domains'])} areas assessed   (coverage and confidence are NOT part of the score)"]
+    if len(history) >= 2:
+        L.append("Trend: " + "  ".join(f"{h['when'][5:10]} {h['score']}" for h in history[-8:]))
+    L.append("")
+    for d in p["domains"]:
+        sc = "not assessed" if d["score"] is None else f"{d['score']:>3}/100"
+        L.append(f"{d['name']:<30} {sc:<13} coverage {round(d['coverage'] * 100):>3}%  confidence {d['confidence']}"
+                 f"  (weight {d['weight']})")
+        for pts, why in d["deductions"][:6]:
+            L.append(f"    -{pts:<5} {why}")
+        if len(d["deductions"]) > 6:
+            L.append(f"    ... and {len(d['deductions']) - 6} more deduction(s)")
+        if d["missing"]:
+            L.append("    not covered: " + ", ".join(POSTURE_SOURCE_HELP.get(m, m) for m in d["missing"]))
+    L += ["", c["framework"]]
+    sym = {"pass": "PASS", "fail": "FAIL", "partial": "PART", "not_assessed": " -- "}
+    for r in c["rows"]:
+        L.append(f"  {sym[r['status']]}  {r['id']:<10} {r['title']:<62} {r['evidence']}")
+    L += ["  " + "  ".join(f"{k}: {v}" for k, v in sorted(c["counts"].items())), "", c["note"],
+          "Score model: 100 minus (severity points x confidence factor) per open finding, failed checks and NO "
+          "attestations; overall = weighted mean of assessed areas only."]
+    return L
+
+
+POSTURE_SOURCE_HELP = {"secops": "SECURITY OVERVIEW", "netsec": "NETWORK SECURITY", "dhcp": "NETWORK SECURITY (DHCP)",
+                       "dns": "NETWORK SECURITY (DNS)", "wifi": "NETWORK SECURITY with Wi-Fi", "firewall": "NETWORK SECURITY (firewall)",
+                       "cve": "SECURITY OVERVIEW (CVE check)", "guardian": "BACKGROUND WATCH", "hunt": "THREAT HUNTING",
+                       "auditlog": "an action in the ACTION LOG", "credstore": "credential check",
+                       "att:backup": "ATTEST backups", "att:offsite": "ATTEST off-site copy", "att:restore": "ATTEST restore test"}
+
+
+# =====================================================================================================
+# NetScout 2.0 — SECURITY WORKSPACE support (Phase 8)
+# Engine side of the remaining workspace sections: Threat Intelligence, Vulnerability Management, Asset
+# Security, Automation (a real headless assessment for schedulers), Evidence & Audit, Security Settings
+# (incl. a verified backup of all NetScout data) - plus versioned database migrations that always take a
+# backup first (development rule 12).
+# =====================================================================================================
+
+VERSION = "5.0.0"
+EDITION = "Security Edition"
+
+
+def _flows_v1(conn):
+    """v0 -> v1: flow databases written before the program column existed get it added; nothing is lost."""
+    if "flows" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+        if "process" not in _cols(conn, "flows"):
+            conn.execute("ALTER TABLE flows ADD COLUMN process TEXT DEFAULT ''")
+        if "source" not in _cols(conn, "flows"):
+            conn.execute("ALTER TABLE flows ADD COLUMN source TEXT DEFAULT 'capture'")
+
+
+FLOW_MIGRATIONS = {1: _flows_v1}
+
+
+# ---------------------------------------------------------------- settings
+def security_setting(key, default=None):
+    return (_load_json(SECURITY_CONFIG_FILE, {}) or {}).get(key, default)
+
+
+def security_setting_set(key, value):
+    cfg = _load_json(SECURITY_CONFIG_FILE, {}) or {}
+    old = cfg.get(key)
+    cfg[key] = value
+    durable_write_json(SECURITY_CONFIG_FILE, cfg, private=True)
+    audit_log("security setting", target=key, method="config", command=f"{old!r} -> {value!r}")
+
+
+def apply_security_settings():
+    """Load the persisted settings into the running engine (called at start-up)."""
+    global VULN_ONLINE
+    v = security_setting("cve_online")
+    if v is not None:                       # only a setting the user actually saved overrides the default
+        VULN_ONLINE = bool(v)
+
+
+# ---------------------------------------------------------------- Threat Intelligence
+def threat_intel_summary(manager):
+    st = vuln_intel_status()
+    cves = [f for f in manager.query() if str(f.get("source", "")).startswith("cve-intel")]
+    open_ = [f for f in cves if f.get("status") in ("open", "acknowledged")]
+    kev = [f for f in open_ if "kev" in str(f.get("source"))]
+    verdicts = collections.Counter(f.get("verdict") or ("open" if f.get("status") == "open" else f.get("status"))
+                                   for f in cves)
+    return {"feeds": st, "cve_findings": len(cves), "open": len(open_), "kev_open": kev,
+            "by_severity": dict(collections.Counter(f.get("severity") for f in open_)), "verdicts": dict(verdicts),
+            "online": VULN_ONLINE}
+
+
+# ---------------------------------------------------------------- Vulnerability Management
+VULN_SLA_DAYS = {"critical": 7, "high": 30, "medium": 90, "low": 180, "info": 365}
+
+
+def vuln_worklist(manager, now=None):
+    """Every vulnerability finding as a worklist: age, fix-by date from the severity's SLA, overdue flag, and
+    the incident it's tracked in. KEV (actively exploited) items get the critical SLA whatever their CVSS."""
+    now = now or datetime.datetime.now()
+    rows = []
+    for f in manager.query():
+        if f.get("category") != "vulnerability" and not str(f.get("source", "")).startswith("cve-intel"):
+            continue
+        try:
+            first = datetime.datetime.fromisoformat(str(f.get("first_seen"))[:19])
+        except ValueError:
+            first = now
+        sla = VULN_SLA_DAYS["critical"] if "kev" in str(f.get("source")) else VULN_SLA_DAYS.get(f.get("severity"), 90)
+        due = first + datetime.timedelta(days=sla)
+        active = f.get("status") in ("open", "acknowledged")
+        rows.append({"id": f["id"], "title": f.get("title", ""), "asset": f.get("asset", ""), "severity": f.get("severity"),
+                     "tier": confidence_tier(f.get("confidence", 50)), "status": f.get("status"),
+                     "verdict": f.get("verdict", ""), "age_days": max(0, (now - first).days), "due": due.date().isoformat(),
+                     "overdue": active and now > due, "kev": "kev" in str(f.get("source")), "active": active})
+    rows.sort(key=lambda r: (not r["active"], not r["overdue"], not r["kev"], -_sev_rank(r["severity"]), -r["age_days"]))
+    act = [r for r in rows if r["active"]]
+    return {"rows": rows, "open": len(act), "overdue": sum(r["overdue"] for r in act),
+            "kev": sum(r["kev"] for r in act), "mean_age": round(sum(r["age_days"] for r in act) / len(act), 1) if act else 0,
+            "closed": len(rows) - len(act)}
+
+
+# ---------------------------------------------------------------- Asset Security
+def asset_security(manager, irm=None, devices=None):
+    """Per-device security: every known device with its open findings, worst severity, a 0-100 device score
+    (same deduction model as the posture score) and any open incident. Worst first."""
+    try:
+        inv = inventory_list()
+    except Exception:
+        inv = []
+    by_ip = collections.defaultdict(list)
+    for f in manager.query():
+        if f.get("status") in ("open", "acknowledged"):
+            by_ip[str(f.get("asset", ""))].append(f)
+    rows, seen = [], set()
+    for d in inv + [dict(last_ip=x.get("ip"), label=x.get("label"), mac=x.get("mac"), type=x.get("type"),
+                         vendor=x.get("vendor")) for x in devices or []]:
+        ip = d.get("last_ip") or ""
+        key = d.get("mac") or ip
+        if not ip or key in seen:
+            continue
+        seen.add(key)
+        fs = by_ip.get(ip, []) + (by_ip.get(d.get("mac"), []) if d.get("mac") else [])
+        ded = sum(POSTURE_SEV_POINTS.get(f.get("severity"), 0) * {"confirmed": 1.0, "suspected": 0.6, "unverified": 0.3}
+                  .get(confidence_tier(f.get("confidence", 50)), 0.1) for f in fs)
+        incs = [i["id"] for i in (irm.all(include_closed=False) if irm else []) if ip in (i.get("assets") or [])]
+        rows.append({"ip": ip, "mac": d.get("mac") or "", "label": d.get("label") or d.get("vendor") or "",
+                     "type": d.get("type") or "", "owner": d.get("owner") or "", "last_seen": str(d.get("last_seen") or "")[:16],
+                     "findings": sorted(fs, key=lambda f: -_sev_rank(f.get("severity"))),
+                     "worst": max((f.get("severity") for f in fs), key=_sev_rank, default=""),
+                     "score": max(0, round(100 - ded)), "incidents": incs})
+    rows.sort(key=lambda r: (r["score"], -len(r["findings"])))
+    return rows
+
+
+# ---------------------------------------------------------------- Automation (headless, for schedulers)
+def dashboard_security(manager=None, irm=None, now=None):
+    """The security half of the 3.0 DASHBOARD, read from local stores only - no network, no scan, nothing
+    re-measured: open findings by severity, open incidents, vulnerabilities past their fix-by date, the LAST
+    RECORDED posture score (with its date and coverage), the Guardian's last monitoring pass, and how fresh
+    the threat-intel cache is. Each part is None when there is nothing on record, so the dashboard can say
+    "not assessed yet" instead of showing a number nobody measured. Never raises."""
+    now = now or datetime.datetime.now()
+    out = {"findings": None, "incidents": None, "vulns": None, "posture": None, "guardian": None, "intel": None}
+    try:
+        m = manager if manager is not None else SecurityEventManager()
+        active = [f for f in m.query() if f.get("status") in ("open", "acknowledged")]
+        by = {s: 0 for s in SEVERITY_LEVELS}
+        for f in active:
+            sev = f.get("severity") if f.get("severity") in by else "medium"
+            by[sev] += 1
+        total = len(m.query())
+        if total:
+            out["findings"] = {"open": len(active), "by_severity": by, "total": total}
+        wl = vuln_worklist(m, now=now)
+        if wl["open"] or wl["closed"]:
+            out["vulns"] = {"open": wl["open"], "overdue": wl["overdue"], "kev": wl["kev"]}
+    except Exception:
+        pass
+    try:
+        r = irm if irm is not None else IncidentResponseManager()
+        sm = r.summary()
+        if sm.get("total"):
+            out["incidents"] = {"open": sm["open"], "total": sm["total"], "by_status": sm["by_status"]}
+    except Exception:
+        pass
+    try:
+        hist = (posture_state_load().get("history") or [])
+        if hist:
+            h = hist[-1]
+            out["posture"] = {"score": h.get("score"), "coverage": h.get("coverage"),
+                              "confidence": h.get("confidence"), "when": str(h.get("when") or "")[:16],
+                              "previous": hist[-2].get("score") if len(hist) >= 2 else None}
+    except Exception:
+        pass
+    try:
+        passes = GuardianState().health.get("passes") or []
+        if passes:
+            last = passes[-1]
+            out["guardian"] = {"last": str(last.get("end") or "")[:16], "ok": bool(last.get("ok")),
+                               "devices": int(last.get("devices") or 0), "passes": len(passes),
+                               "baseline": bool((guardian_baseline_load() or {}).get("devices"))}
+    except Exception:
+        pass
+    try:
+        st = vuln_intel_status()
+        if st.get("kev") or st.get("products"):
+            out["intel"] = {"kev": st["kev"], "age_h": st.get("kev_age_h"), "products": st.get("products", 0),
+                            "online": bool(st.get("online"))}
+    except Exception:
+        pass
+    return out
+
+
+def security_assess_headless(networks=None, alert=True, log=print, manager=None):
+    """What a scheduled task runs (CLI: `secassess`): scan, the read-only security assessment, CVE matching
+    and the posture score; then alert on NEW high/critical findings through the Guardian channels. Returns
+    (exit_code, summary). Exit codes: 0 = nothing new and serious, 1 = new high/critical findings, 2 = error."""
+    manager = manager or SecurityEventManager()
+    try:
+        info = net_info()
+        nets = [parse_range(n) for n in networks] if networks else [None]
+        devs = []
+        for net in nets:
+            devs += scan(info, ports=True, vendors=True, log=lambda m: None, net=net)
+        before = {f["id"] for f in manager.all()}
+        assess_network(devs, info=info, manager=manager)
+        cve_assess(devs, banners=collect_banners(devs), manager=manager, log=lambda m: None)
+        p, _c = posture_run(manager)
+        new_bad = [f for f in manager.query(status="open") if f["id"] not in before
+                   and f.get("severity") in ("critical", "high")]
+        summary = (f"{len(devs)} device(s); {len(new_bad)} new high/critical finding(s); posture "
+                   f"{'-' if p['score'] is None else p['score']}/100 (coverage {round(p['coverage'] * 100)}%)")
+        log(summary)
+        if alert and new_bad:
+            events = [{"severity": "alert" if f["severity"] == "critical" else "warn", "kind": "security_finding",
+                       "ip": f.get("asset", ""), "text": f"{f['severity'].upper()}: {f['title']} ({f.get('asset', '')})"}
+                      for f in new_bad]
+            for ch, ok, msg in guardian_dispatch(events, dict(guardian_config_load(), desktop=False)):
+                log(f"  -> {ch}: {msg}")
+        audit_log("scheduled security assessment", target="network", method="automation", command=summary[:200],
+                  ok=True)
+        return (1 if new_bad else 0), summary
+    except Exception as e:      # a scheduled run must report, not crash silently
+        log(f"security assessment failed: {e}")
+        return 2, str(e)
+
+
+def automation_schedule_command(os_name, program=None, at="07:30", freq="daily", weekday="MON"):
+    """The one OS command that schedules the headless assessment (Windows Task Scheduler / cron)."""
+    prog = program or ("NetScout.exe" if os_name == "Windows" else "netscout")
+    hh, mm = ((at or "07:30").split(":") + ["0"])[:2]
+    if os_name == "Windows":
+        sc = "/sc daily" if freq == "daily" else f"/sc weekly /d {weekday}"
+        return f'schtasks /create /tn "NetScout-SecurityAssessment" /tr "\\"{prog}\\" secassess" {sc} /st {int(hh):02d}:{int(mm):02d} /f'
+    dow = "*" if freq == "daily" else str({"MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6, "SUN": 0}.get(weekday, 1))
+    return f'(crontab -l 2>/dev/null; echo "{int(mm)} {int(hh)} * * {dow} {prog} secassess") | crontab -'
+
+
+# ---------------------------------------------------------------- Evidence & Audit
+def evidence_index(irm):
+    """Every evidence item of every incident with its hash and a fresh verification."""
+    rows = []
+    for inc in irm.all():
+        ok, probs = irm.verify_evidence(inc["id"])
+        bad = {p.split(":")[0] for p in probs}
+        for e in inc.get("evidence") or []:
+            rows.append({"incident": inc["id"], "id": e["id"], "when": e["ts"], "kind": e["kind"], "summary": e["summary"],
+                         "sha256": e["sha256"], "intact": e["id"] not in bad})
+    return rows
+
+
+# ---------------------------------------------------------------- Security Settings: data backup
+def netscout_data_files():
+    """Every file NetScout keeps in the user's home folder (settings, stores, logs, databases)."""
+    home = os.path.expanduser("~")
+    out = []
+    for name in sorted(os.listdir(home)):
+        p = os.path.join(home, name)
+        if name.startswith(".netscout") and os.path.isfile(p) and not name.endswith((".tmp", "-wal", "-shm", ".lock")):
+            out.append(p)
+    for d in (EVIDENCE_DIR, VULN_CACHE_DIR, HISTORY_DIR):
+        if os.path.isdir(d):
+            for root, _dirs, files in os.walk(d):
+                out += [os.path.join(root, f) for f in sorted(files)]
+    return out
+
+
+def security_backup(dest_zip):
+    """A consistent backup of ALL NetScout data into one zip: SQLite databases through SQLite's online backup
+    (consistent even while NetScout runs), everything else copied as-is, plus a manifest with SHA-256 per
+    file. The zip is re-read and every file re-hashed before this reports success. Saved secrets stay sealed
+    (DPAPI / Keychain / Secret Service) - they only open again for the same user. Returns (ok, message)."""
+    import zipfile
+    home = os.path.expanduser("~")
+    files = netscout_data_files()
+    manifest = {"netscout": VERSION, "created": datetime.datetime.now().isoformat(timespec="seconds"),
+                "files": {}}
+    tmpdir = tempfile.mkdtemp(prefix="netscout-backup-")
+    try:
+        with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in files:
+                arc = os.path.relpath(p, home).replace(os.sep, "/")
+                src = p
+                if p.endswith(".db"):
+                    src = os.path.join(tmpdir, os.path.basename(p))
+                    try:
+                        a, b = sqlite3.connect(p), sqlite3.connect(src)
+                        with b:
+                            a.backup(b)
+                        a.close()
+                        b.close()
+                    except sqlite3.Error:
+                        src = p
+                with open(src, "rb") as f:
+                    data = f.read()
+                manifest["files"][arc] = hashlib.sha256(data).hexdigest()
+                z.writestr(arc, data)
+            z.writestr("NETSCOUT_BACKUP_MANIFEST.json", json.dumps(manifest, indent=1))
+        with zipfile.ZipFile(dest_zip) as z:
+            for arc, h in manifest["files"].items():
+                if hashlib.sha256(z.read(arc)).hexdigest() != h:
+                    return False, f"backup verification failed at {arc}"
+        if OS != "Windows":
+            os.chmod(dest_zip, 0o600)
+        audit_log("data backup", target=dest_zip, method="backup", command=f"{len(files)} file(s)", ok=True)
+        return True, f"Backed up {len(files)} file(s) to {dest_zip} - verified. Restore: unzip into your home folder."
+    except OSError as e:
+        return False, f"backup failed: {e}"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def audit_lines(result):
     """Readable, report-ready rendering of a security_audit()."""
     r = result
@@ -9888,17 +18776,17 @@ def remember_gateway(key, mac):
     """Store the router's MAC per network and return the one stored before ('' the first time)."""
     if not mac:
         return ""
-    data = _load_json(GW_FILE, {})
-    if not isinstance(data, dict):
-        data = {}
-    prev = data.get(key, "")
-    if prev != norm_mac(mac):
+    seen = []
+
+    def change(data):
+        seen.append(data.get(key, ""))
         data[key] = norm_mac(mac)
-        try:
-            _save_json_atomic(GW_FILE, data)
-        except OSError:
-            pass
-    return prev
+    try:
+        update_json(GW_FILE, {}, change)
+    except OSError:
+        if not seen:                      # couldn't even read it: same answer as a first sighting
+            return ""
+    return seen[0] if seen else ""
 
 
 # =========================================================== traceroute
@@ -10304,10 +19192,7 @@ def rows_to_json(rows, cols=None):
 def save_rows(path, rows, cols, fmt, private=False):
     """Write rows as 'csv' or 'json' to path. Same ownership convention as emit()'s text saves."""
     text = rows_to_csv(rows, cols) if fmt == "csv" else rows_to_json(rows, cols)
-    folder = os.path.dirname(os.path.abspath(path))
-    os.makedirs(folder, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="" if fmt == "csv" else "\n") as f:
-        f.write(text)
+    durable_write_text(path, text, private=private, newline="")   # complete file or none - never half a CSV
     set_permissions(path, private)
     return os.path.abspath(path)
 
@@ -10316,10 +19201,7 @@ def emit(lines, save=None, private=False):
     print("\n".join(lines))
     if save:
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        folder = os.path.dirname(os.path.abspath(save))
-        os.makedirs(folder, exist_ok=True)
-        with open(save, "w", encoding="utf-8") as f:
-            f.write(f"NetScout report - {stamp}\n\n" + "\n".join(lines) + "\n")
+        durable_write_text(save, f"NetScout report - {stamp}\n\n" + "\n".join(lines) + "\n", private=private)
         set_permissions(save, private)
         who = "owner only" if private else "readable by everyone"
         print(f"\nSaved to {os.path.abspath(save)}  ({who}, plain text)")
@@ -10396,9 +19278,14 @@ def main():
     s.add_argument("--no-vendor", action="store_true", help="skip MAC vendor lookup")
     s.add_argument("--save")
     s.add_argument("--private", action="store_true", help="save file readable by owner only")
-    p = sub.add_parser("ping")
+    p = sub.add_parser("ping", help="precise ping; --trace for the route, --mtu for the largest packet size")
     p.add_argument("host")
-    p.add_argument("-c", type=int, default=4)
+    p.add_argument("-c", type=int, default=4, help="number of echoes (0 = until Ctrl+C)")
+    p.add_argument("--trace", action="store_true", help="trace the route - every hop probed at once")
+    p.add_argument("--mtu", action="store_true", help="measure the path MTU (largest unfragmented packet)")
+    db = sub.add_parser("dnsbench", help="DNS speed test: your DNS server vs Cloudflare, Google, Quad9, OpenDNS")
+    db.add_argument("--save")
+    db.add_argument("--private", action="store_true", help="save file readable by owner only")
     bt = sub.add_parser("bluetooth", help="passive BLE scan for nearby Bluetooth devices ('bleak' auto-installs)")
     bt.add_argument("--seconds", type=float, default=8.0)
     bt.add_argument("--save")
@@ -10414,6 +19301,13 @@ def main():
     pp.add_argument("--no-banners", action="store_true")
     pp.add_argument("--save")
     pp.add_argument("--private", action="store_true", help="save file readable by owner only")
+    sub.add_parser("platform", help="5.0: which features work on this computer, how, and why not")
+    ip_ = sub.add_parser("identify", help="5.0: identify the services and the operating system of ONE host "
+                                           "(safe read-only probes; your own network only)")
+    ip_.add_argument("host", help="IP address or host name on your network")
+    ip_.add_argument("--ports", default="common", help="common | 1-1024 | 22,80,443,8000-8100")
+    ip_.add_argument("--save")
+    ip_.add_argument("--private", action="store_true", help="save file readable by owner only")
     w = sub.add_parser("wifi")
     w.add_argument("--ssid")
     w.add_argument("--save")
@@ -10421,6 +19315,10 @@ def main():
     ifp = sub.add_parser("interfaces", help="every network interface on this machine - MAC, IPv4, IPv6")
     ifp.add_argument("--save")
     ifp.add_argument("--private", action="store_true", help="save file readable by owner only")
+    sa = sub.add_parser("secassess", help="headless security assessment for a scheduler: scan, assess, CVE "
+                                          "check, posture; alerts on NEW high/critical findings (exit 1 if any)")
+    sa.add_argument("--networks", default="", help="one or more CIDRs/ranges (default: your own network)")
+    sa.add_argument("--no-alert", action="store_true", help="don't send alerts, just record and print")
     wr = sub.add_parser("wreport", help="weekly health report: scan, grade A-F, risks worst-first + what "
                                         "changed; save HTML and/or email it (for a scheduled task / cron)")
     wr.add_argument("--networks", default="", help="one or more CIDRs/ranges (default: your own network)")
@@ -10428,20 +19326,69 @@ def main():
     wr.add_argument("--email", action="store_true", help="email it using the saved Guardian SMTP settings")
     wr.add_argument("--no-snapshot", action="store_true", help="don't save a fresh snapshot afterwards")
     wr.add_argument("--private", action="store_true", help="save files readable by owner only")
+    sv = sub.add_parser("service", help="4.1 background monitoring service: run | start | stop | status | install | "
+                                        "uninstall (keeps measuring while the app is closed; read-only)")
+    sv.add_argument("action", choices=["run", "start", "stop", "status", "install", "uninstall"])
+    sv.add_argument("--yes", action="store_true", help="install / uninstall: you have read the plan - do it")
     a = ap.parse_args()
 
     if a.cmd is None:
         menu()
+    elif a.cmd == "service":
+        try:
+            from netscout_intel import service as _svc
+        except Exception as e:                      # the intelligence package is not next to this file
+            sys.exit(f"The background service needs the netscout_intel folder next to netscout.py ({e}).")
+        if a.action in ("install", "uninstall"):
+            plan = _svc.install_plan()
+            print(f"{'Installing' if a.action == 'install' else 'Removing'} 'start at login' - {plan['note']}\n")
+            for path_, text in plan["files"].items():
+                print(f"file: {path_}" + ("\n" + text if a.action == "install" else " (removed)"))
+            for c in plan["commands" if a.action == "install" else "uninstall"]:
+                print("run:  " + " ".join(c))
+            if not a.yes:
+                print("\nNothing was changed. Run again with --yes to do exactly this.")
+                sys.exit(1)
+            r = (_svc.install if a.action == "install" else _svc.uninstall)(confirm=True, plan=plan)
+            for step, ok, msg in r["steps"]:
+                print(f"{'OK  ' if ok else 'FAIL'} {step}" + (f" - {msg}" if msg and not ok else ""))
+            sys.exit(0 if r["ok"] else 1)
+        sys.exit(_svc.cli(a.action))
+    elif a.cmd == "secassess":
+        apply_security_settings()
+        code, _summary = security_assess_headless([n for n in a.networks.replace(",", " ").split() if n] or None,
+                                                  alert=not a.no_alert)
+        sys.exit(code)
     elif a.cmd == "info":
         emit(info_lines(net_info()))
     elif a.cmd == "interfaces":
         emit(iface_lines(list_interfaces()), a.save, a.private)
     elif a.cmd == "scan":
         info = net_info()
-        devs = type_filter(scan(info, ports=not a.no_ports, vendors=not a.no_vendor), a.type)
+        found = scan(info, ports=not a.no_ports, vendors=not a.no_vendor)
+        record_scan(found, info)
+        devs = type_filter(found, a.type)
         emit(scan_lines(devs), a.save, a.private)
     elif a.cmd == "ping":
-        ping_host(a.host, a.c)
+        if a.trace:
+            hops, target, err = traceroute_native(a.host, on_hop=lambda h: print(trace_hop_line(h)))
+            if err:
+                argv, err2 = traceroute_cmd(a.host)
+                if not argv:
+                    sys.exit(err2 or err)
+                subprocess.call(argv)
+            else:
+                print("")
+                for line in trace_lines(hops, target):
+                    print(line)
+        elif a.mtu:
+            for line in mtu_lines(path_mtu(a.host)):
+                print(line)
+        else:
+            ping_host(a.host, a.c)
+    elif a.cmd == "dnsbench":
+        print("Timing DNS servers (each name asked twice: once fresh, once from the server's cache)...")
+        emit(dns_bench_lines(dns_benchmark()), a.save, a.private)
     elif a.cmd == "bluetooth":
         devs, err = bluetooth_scan(duration=max(1.0, a.seconds))
         if err:
@@ -10461,6 +19408,17 @@ def main():
             emit(port_lines(port_scan(targets, ports, grab_banners=not a.no_banners)), a.save, a.private)
         except ValueError as e:
             sys.exit(f"Error: {e}")
+    elif a.cmd == "platform":
+        try:
+            from netscout_intel import platforms as _pf
+        except ImportError as e:
+            sys.exit(f"The platform report needs the netscout_intel folder next to netscout.py ({e}).")
+        print("\n".join(_pf.report_lines()))
+    elif a.cmd == "identify":
+        try:
+            emit(identify_host_lines(a.host, parse_ports(a.ports)), a.save, a.private)
+        except ValueError as e:
+            sys.exit(f"Error: {e}")
     elif a.cmd == "wifi":
         lines, _ = wifi_report(a.ssid, net_info())
         emit(lines, a.save, a.private)
@@ -10477,13 +19435,13 @@ def main():
         snaps = list_snapshots()
         prev = load_snapshot(snaps[0]["stamp"]) if snaps else None    # last run's snapshot ~ a week ago
         rep = health_report(devs, info=info, prev_devs=prev)
+        inventory_record(devs, info=info, grade=rep["grade"])
         emit(health_report_lines(rep))
         html = health_report_html(rep)
         path = a.save or os.path.join(os.path.expanduser("~"),
                                       "netscout_health_%s.html" % datetime.datetime.now().strftime("%Y%m%d"))
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(html)
+            durable_write_text(path, html, private=bool(a.private), newline="")
             if a.private:
                 set_permissions(path, private=True)
             print(f"\nSaved HTML report: {path}")
