@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/dashboard-4.0.png" alt="NetScout 4.0 dashboard" width="880">
+  <img src="screenshots/netscout-5.0.gif" alt="NetScout 5.0 identifying every open port of a test lab" width="880">
 </p>
 
 NetScout shows you every device on your network, what each one is, and whether anything looks wrong — then gives you the tools to look closer and keep it safe. It runs on **Windows, macOS and Linux**, is written in **pure Python standard library** (no third-party runtime dependencies), and ships as a **standalone app** that needs nothing installed on the machines you run it on.
@@ -41,6 +41,10 @@ and it tells you how sure it is. Full notes are in the [5.0.0 release notes](doc
 and the Windows / macOS / Linux matrix are in the [Detection and Compatibility](docs/DETECTION_AND_COMPATIBILITY.md) document ([PDF](docs/NetScout_Detection_and_Compatibility.pdf)).
 
 ![PORT SCAN in 5.0: product, version and how sure NetScout is, for every open port](screenshots/portscan-5.0.png)
+
+| The OS verdict, with its evidence (`identify`) | What works on this computer |
+|---|---|
+| ![The OS verdict and its evidence](screenshots/identify-5.0.png) | ![What works on this computer](screenshots/platform-5.0.png) |
 
 - **Service identification.** Safe, read-only probes on every open port: greeting, HTTP, TLS certificate,
   SMB2/NTLM, RDP, Redis, PostgreSQL, DNS (TCP and UDP) and SNMPv3. There are 91 fingerprints and two new
@@ -265,9 +269,15 @@ NetScout's Security Edition turns the scanner into a defensive security platform
 
 ## Screenshots
 
-| Bluetooth & item-tracker detection | IP camera (ONVIF) control |
+| The Reaper: standing by, scanning, threat detected | Scan settings in their own window |
 |---|---|
-| ![Bluetooth](screenshots/bluetooth.png) | ![IP camera](screenshots/ip-camera.png) |
+| ![The Reaper's states](screenshots/reaper-states-5.0.png) | ![Scan settings](screenshots/settings-4.1.2.png) |
+
+| Data & backups | Security overview |
+|---|---|
+| ![Data and backups](screenshots/datahealth-5.0.png) | ![Security overview](screenshots/secops-5.0.png) |
+
+All screenshots come from the real app (5.0, running against a local test lab). Every IP and MAC address is blurred.
 
 ---
 
