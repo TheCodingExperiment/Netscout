@@ -259,7 +259,7 @@ NetScout's Security Edition turns the scanner into a defensive security platform
 - **Pure standard library.** No `pip install` needed to run from source; Bluetooth is the only optional extra.
 - **Truly standalone builds.** The packaged app bundles its own Python and Tcl/Tk — target machines need nothing installed. The build scripts *prove* it before they finish.
 - **Cross-platform**, with per-OS backends that degrade gracefully when a feature isn't available on a given machine.
-- **2,000+ automated checks** across 80 test files covering the engine and the GUI — including processes killed mid-save and a simulated network driving the native engine end to end.
+- **470 automated tests** across 140 test files covering the engine and the GUI — including processes killed mid-save and a simulated network driving the native engine end to end.
 - **Switch X-ray.** Point it at a managed switch and read it (read-only SNMP): every port's **cable health** *and* a **port map** of which device is plugged into each port — named from your scan, with its VLAN — so you can see your whole switch at a glance and find exactly where a device lives.
 - **Find it instantly.** A live **search box** filters the device table as you type — by IP, name, brand, vendor, type, even risk level — and a **PRIORITY** column ranks every device by a 0–100 threat score, so whatever needs your attention is already at the top.
 - **24/7 Guardian.** Leave it running and NetScout watches over time: it diffs every scan into a plain-language **"what changed" feed** (new/departed devices, newly opened ports, rising risk), learns an approved **baseline** and flags drift from it, and pushes alerts to **desktop, e-mail, and Slack/Teams/Discord** — so you hear about it even with the app closed.
